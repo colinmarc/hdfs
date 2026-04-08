@@ -184,5 +184,5 @@ func (s *blockReadStream) readPacketHeader() (*hdfs.PacketHeaderProto, error) {
 	packetHeader := &hdfs.PacketHeaderProto{}
 	err = proto.Unmarshal(packetHeaderBytes, packetHeader)
 
-	return packetHeader, nil
+	return packetHeader, err
 }

@@ -28,6 +28,40 @@ write_conf() {
 EOF
 }
 
+write_nameservice_conf() {
+  mkdir -p "$1"
+  cat > "$1/core-site.xml" <<EOF
+<?xml version="1.0"?>
+<configuration>
+  <property>
+    <name>fs.defaultFS</name>
+    <value>hdfs://mycluster</value>
+  </property>
+</configuration>
+EOF
+  cat > "$1/hdfs-site.xml" <<EOF
+<?xml version="1.0"?>
+<configuration>
+  <property>
+    <name>dfs.nameservices</name>
+    <value>mycluster</value>
+  </property>
+  <property>
+    <name>dfs.ha.namenodes.mycluster</name>
+    <value>nn1,nn2</value>
+  </property>
+  <property>
+    <name>dfs.namenode.rpc-address.mycluster.nn1</name>
+    <value>127.0.0.1:1</value>
+  </property>
+  <property>
+    <name>dfs.namenode.rpc-address.mycluster.nn2</name>
+    <value>127.0.0.1:2</value>
+  </property>
+</configuration>
+EOF
+}
+
 assert_conf_found() {
   case "$output" in
     *"Couldn't find a namenode"*)
@@ -65,6 +99,21 @@ assert_conf_found() {
   assert_failure
   assert_match "Couldn't connect to namenode" "$output"
   assert_conf_found
+}
+
+@test "a nameservice in an HDFS URL is resolved to its namenode addresses" {
+  write_nameservice_conf "$HADOOP_TEST_HOME/etc/hadoop"
+
+  # The URL names the nameservice, not a host, so the client has to look up
+  # the rpc addresses backing it. Reaching a configured address (even though
+  # the connection is refused) proves the resolution happened.
+  run env -u HADOOP_NAMENODE \
+    HADOOP_CONF_DIR="$HADOOP_TEST_HOME/etc/hadoop" \
+    HADOOP_HOME="$HADOOP_TEST_HOME" \
+    $HDFS ls hdfs://mycluster/
+  assert_failure
+  assert_match "Couldn't connect to namenode" "$output"
+  assert_match "127.0.0.1:" "$output"
 }
 
 @test "configuration is loaded from /etc/hadoop/conf when the environment is unset" {

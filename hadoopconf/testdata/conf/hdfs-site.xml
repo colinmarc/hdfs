@@ -17,7 +17,7 @@
 <configuration>
     <property>
         <name>dfs.nameservices</name>
-        <value>tests</value>
+        <value>mycluster</value>
     </property>
     <property>
        <name>dfs.ha.automatic-failover.enabled</name>

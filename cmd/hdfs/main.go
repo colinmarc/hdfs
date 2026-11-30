@@ -365,7 +365,12 @@ func getClient(namenode string) (*hdfs.Client, error) {
 
 	options := hdfs.ClientOptionsFromConf(conf)
 	if namenode != "" {
-		options.Addresses = strings.Split(namenode, ",")
+		// A namenode may be given as a nameservice in a federated cluster.
+		if nns := conf.NamenodesForNameservice(namenode); nns != nil {
+			options.Addresses = nns
+		} else {
+			options.Addresses = strings.Split(namenode, ",")
+		}
 	}
 
 	if options.Addresses == nil {

@@ -66,9 +66,12 @@ type NamenodeConnectionOptions struct {
 	// DialFunc is used to connect to the namenodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
-	// ReadTimeout determines the deadline when reading from datanode connection
+	// ReadTimeout is the maximum amount of time to wait for a response from
+	// the namenode. This includes the initial handshake and every RPC call.
+	// A zero value means no timeout.
 	ReadTimeout time.Duration
-	// WriteTimeout determines the deadline when writing to datanode connection
+	// WriteTimeout is the maximum amount of time to wait for a request to be
+	// written to the namenode. A zero value means no timeout.
 	WriteTimeout time.Duration
 	// KerberosClient is used to connect to kerberized HDFS clusters. If provided,
 	// the NamenodeConnection will always mutually athenticate when connecting
@@ -142,8 +145,10 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 
 func (c *NamenodeConnection) resolveConnection() error {
 	if c.conn != nil {
+		// Refresh the deadlines before every request.
 		if err := c.setTimeout(); err != nil {
-			return nil
+			c.markFailure(err)
+			return err
 		}
 		return nil
 	}
@@ -164,11 +169,12 @@ func (c *NamenodeConnection) resolveConnection() error {
 
 		c.host = host
 		c.conn, err = c.dialFunc(context.Background(), "tcp", host.address)
-		if err := c.setTimeout(); err != nil {
+		if err != nil {
 			c.markFailure(err)
 			continue
 		}
-		if err != nil {
+
+		if err = c.setTimeout(); err != nil {
 			c.markFailure(err)
 			continue
 		}
@@ -235,12 +241,21 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 
 		err = c.transport.readResponse(c.conn, method, requestID, resp)
 		if err != nil {
-			// Only retry on a standby exception.
-			if nerr, ok := err.(*NamenodeError); ok && nerr.exception == standbyExceptionClass {
-				c.markFailure(err)
-				continue
+			if nerr, ok := err.(*NamenodeError); ok {
+				// Only retry on a standby exception.
+				if nerr.exception == standbyExceptionClass {
+					c.markFailure(err)
+					continue
+				}
+
+				// The response was read successfully; the connection is still
+				// usable, so keep it open.
+				return err
 			}
 
+			// A network error (including a timeout) leaves the connection in
+			// an unknown state, so don't reuse it for the next request.
+			c.markFailure(err)
 			return err
 		}
 

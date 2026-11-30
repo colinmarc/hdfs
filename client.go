@@ -69,9 +69,12 @@ type ClientOptions struct {
 	// NamenodeDialFunc is used to connect to the namenodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	NamenodeDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
-	// NamenodeReadTimeout determines the deadline when reading from datanode connection
+	// NamenodeReadTimeout is the maximum amount of time to wait for a response
+	// from the namenode. This includes the initial handshake and every RPC
+	// call. A zero value means no timeout.
 	NamenodeReadTimeout time.Duration
-	// NamenodeWriteTimeout determines the deadline when writing to datanode connection
+	// NamenodeWriteTimeout is the maximum amount of time to wait for a request
+	// to be written to the namenode. A zero value means no timeout.
 	NamenodeWriteTimeout time.Duration
 	// DatanodeDialFunc is used to connect to the datanodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.

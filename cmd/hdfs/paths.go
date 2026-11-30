@@ -98,7 +98,12 @@ func expandGlobs(client *hdfs.Client, globbedPath string) ([]string, error) {
 	}
 
 	list, err := client.ReadDir(base)
-	if err != nil {
+	if os.IsNotExist(err) {
+		// A glob can match a parent directory whose remaining path components
+		// do not exist (for example, "/a/*/missing/*"). Hadoop skips those
+		// branches rather than failing the whole expansion.
+		return nil, nil
+	} else if err != nil {
 		return nil, err
 	}
 

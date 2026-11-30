@@ -42,11 +42,13 @@ type NamenodeConnection struct {
 	kerberosServicePrincipleName string
 	kerberosRealm                string
 
-	dialFunc  func(ctx context.Context, network, addr string) (net.Conn, error)
-	conn      net.Conn
-	host      *namenodeHost
-	hostList  []*namenodeHost
-	transport transport
+	dialFunc     func(ctx context.Context, network, addr string) (net.Conn, error)
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	conn         net.Conn
+	host         *namenodeHost
+	hostList     []*namenodeHost
+	transport    transport
 
 	reqLock sync.Mutex
 	done    chan struct{}
@@ -64,6 +66,13 @@ type NamenodeConnectionOptions struct {
 	// DialFunc is used to connect to the namenodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	// ReadTimeout is the maximum amount of time to wait for a response from
+	// the namenode. This includes the initial handshake and every RPC call.
+	// A zero value means no timeout.
+	ReadTimeout time.Duration
+	// WriteTimeout is the maximum amount of time to wait for a request to be
+	// written to the namenode. A zero value means no timeout.
+	WriteTimeout time.Duration
 	// KerberosClient is used to connect to kerberized HDFS clusters. If provided,
 	// the NamenodeConnection will always mutually athenticate when connecting
 	// to the namenode(s).
@@ -114,9 +123,11 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 		kerberosServicePrincipleName: options.KerberosServicePrincipleName,
 		kerberosRealm:                realm,
 
-		dialFunc:  options.DialFunc,
-		hostList:  hostList,
-		transport: &basicTransport{clientID: clientId},
+		dialFunc:     options.DialFunc,
+		readTimeout:  options.ReadTimeout,
+		writeTimeout: options.WriteTimeout,
+		hostList:     hostList,
+		transport:    &basicTransport{clientID: clientId},
 
 		done: make(chan struct{}),
 	}
@@ -134,6 +145,11 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 
 func (c *NamenodeConnection) resolveConnection() error {
 	if c.conn != nil {
+		// Refresh the deadlines before every request.
+		if err := c.setTimeout(); err != nil {
+			c.markFailure(err)
+			return err
+		}
 		return nil
 	}
 
@@ -154,6 +170,11 @@ func (c *NamenodeConnection) resolveConnection() error {
 		c.host = host
 		c.conn, err = c.dialFunc(context.Background(), "tcp", host.address)
 		if err != nil {
+			c.markFailure(err)
+			continue
+		}
+
+		if err = c.setTimeout(); err != nil {
 			c.markFailure(err)
 			continue
 		}
@@ -183,6 +204,20 @@ func (c *NamenodeConnection) markFailure(err error) {
 	c.host.lastErrorAt = time.Now()
 }
 
+func (c *NamenodeConnection) setTimeout() error {
+	if c.readTimeout > 0 {
+		if err := c.conn.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
+			return err
+		}
+	}
+	if c.writeTimeout > 0 {
+		if err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Execute performs an rpc call. It does this by sending req over the wire and
 // unmarshaling the result into resp.
 func (c *NamenodeConnection) Execute(method string, req proto.Message, resp proto.Message) error {
@@ -206,12 +241,21 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 
 		err = c.transport.readResponse(c.conn, method, requestID, resp)
 		if err != nil {
-			// Only retry on a standby exception.
-			if nerr, ok := err.(*NamenodeError); ok && nerr.exception == standbyExceptionClass {
-				c.markFailure(err)
-				continue
+			if nerr, ok := err.(*NamenodeError); ok {
+				// Only retry on a standby exception.
+				if nerr.exception == standbyExceptionClass {
+					c.markFailure(err)
+					continue
+				}
+
+				// The response was read successfully; the connection is still
+				// usable, so keep it open.
+				return err
 			}
 
+			// A network error (including a timeout) leaves the connection in
+			// an unknown state, so don't reuse it for the next request.
+			c.markFailure(err)
 			return err
 		}
 

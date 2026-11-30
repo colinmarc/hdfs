@@ -1,38 +1,49 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"time"
 
 	"github.com/colinmarc/hdfs/v2"
 )
 
 func put(args []string) {
-	if len(args) != 2 {
+	if len(args) < 2 {
 		fatalWithUsage()
 	}
 
-	dests, nn, err := normalizePaths(args[1:])
+	dests, nn, err := normalizePaths(args[len(args)-1:])
 	if err != nil {
 		fatal(err)
 	}
 
 	dest := dests[0]
-	source, err := filepath.Abs(args[0])
-	if err != nil {
-		fatal(err)
-	}
-
 	client, err := getClient(nn)
 	if err != nil {
 		fatal(err)
 	}
 
-	if filepath.Base(source) == "-" {
-		putFromStdin(client, dest)
-	} else {
+	destInfo, statErr := client.Stat(dest)
+	destIsDir := statErr == nil && destInfo.IsDir()
+	if len(args) > 2 && !destIsDir {
+		fatal(&os.PathError{"put", dest, errors.New("destination must be a directory")})
+	}
+
+	for _, arg := range args[:len(args)-1] {
+		if arg == "-" {
+			putFromStdin(client, dest)
+			continue
+		}
+
+		source, err := filepath.Abs(arg)
+		if err != nil {
+			fatal(err)
+		}
+
 		putFromFile(client, source, dest)
 	}
 }
@@ -47,7 +58,7 @@ func putFromStdin(client *hdfs.Client, dest string) {
 	}
 
 	mode := 0755 | os.ModeDir
-	parentDir := filepath.Dir(dest)
+	parentDir := path.Dir(dest)
 	if parentDir != "." && parentDir != "/" {
 		if err := client.MkdirAll(parentDir, mode); err != nil {
 			fatal(err)
@@ -58,9 +69,15 @@ func putFromStdin(client *hdfs.Client, dest string) {
 	if err != nil {
 		fatal(err)
 	}
-	defer writer.Close()
 
-	io.Copy(writer, os.Stdin)
+	if _, err := io.Copy(writer, os.Stdin); err != nil {
+		writer.Close()
+		fatal(err)
+	}
+
+	if err := closeWriter(writer); err != nil {
+		fatal(err)
+	}
 }
 
 func putFromFile(client *hdfs.Client, source string, dest string) {
@@ -89,7 +106,9 @@ func putFromFile(client *hdfs.Client, source string, dest string) {
 			return err
 		}
 
-		fullDest := path.Join(dest, rel)
+		// rel uses the local filesystem's separator; HDFS paths always use
+		// forward slashes.
+		fullDest := path.Join(dest, filepath.ToSlash(rel))
 		if fi.IsDir() {
 			client.Mkdir(fullDest, mode)
 		} else {
@@ -98,15 +117,19 @@ func putFromFile(client *hdfs.Client, source string, dest string) {
 				return err
 			}
 
-			defer writer.Close()
 			reader, err := os.Open(p)
 			if err != nil {
+				writer.Close()
 				return err
 			}
 
 			defer reader.Close()
-			_, err = io.Copy(writer, reader)
-			if err != nil {
+			if _, err := io.Copy(writer, reader); err != nil {
+				writer.Close()
+				return err
+			}
+
+			if err := closeWriter(writer); err != nil {
 				return err
 			}
 		}
@@ -117,4 +140,21 @@ func putFromFile(client *hdfs.Client, source string, dest string) {
 	if err != nil {
 		fatal(err)
 	}
+}
+
+// closeWriter retries Close while the namenode reports that the file is still
+// being replicated. HDFS only releases the file lease once all blocks have
+// been acknowledged, which can take a moment after the data itself is written.
+func closeWriter(w *hdfs.FileWriter) error {
+	var err error
+	for i := 0; i < 300; i++ {
+		err = w.Close()
+		if !hdfs.IsErrReplicating(err) {
+			return err
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	return err
 }

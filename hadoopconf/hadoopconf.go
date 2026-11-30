@@ -114,43 +114,115 @@ func Load(path string) (HadoopConf, error) {
 	return conf, nil
 }
 
-// Namenodes returns the namenode hosts present in the configuration. The
-// returned slice will be sorted and deduped. The values are loaded from
-// fs.defaultFS (or the deprecated fs.default.name), or fields beginning with
-// dfs.namenode.rpc-address.
+// Namenodes returns the namenode hosts for the default filesystem. The
+// returned slice will be sorted and deduped.
 //
-// To handle 'logical' clusters Namenodes will not return any cluster names
-// found in dfs.ha.namenodes.<clustername> properties.
+// The filesystem is determined by fs.defaultFS (or the deprecated
+// fs.default.name). If it names a nameservice declared in dfs.nameservices,
+// the namenodes backing that nameservice are returned, as resolved by
+// NamenodesForNameservice; namenodes belonging to other nameservices in the
+// same federated configuration are never included. If the property points
+// directly at a namenode address, that address is returned. If no default
+// filesystem is configured, the address in dfs.namenode.rpc-address is
+// returned when present.
 //
-// If no namenode addresses can befound, Namenodes returns a nil slice.
+// If no namenode addresses can be found, Namenodes returns a nil slice.
 func (conf HadoopConf) Namenodes() []string {
-	nns := make(map[string]bool)
-	var clusterNames []string
+	fs := conf["fs.defaultFS"]
+	if fs == "" {
+		fs = conf["fs.default.name"]
+	}
 
-	for key, value := range conf {
-		if strings.Contains(key, "fs.default") {
-			nnUrl, _ := url.Parse(value)
-			nns[nnUrl.Host] = true
-		} else if strings.HasPrefix(key, "dfs.namenode.rpc-address.") {
-			nns[value] = true
-		} else if strings.HasPrefix(key, "dfs.ha.namenodes.") {
-			clusterNames = append(clusterNames, key[len("dfs.ha.namenodes."):])
+	if fs != "" {
+		if u, err := url.Parse(fs); err == nil && u.Host != "" {
+			for _, ns := range conf.nameservices() {
+				if ns == u.Host {
+					// u.Host is a nameservice, not a namenode; do not fall
+					// back to returning it as an address.
+					return conf.NamenodesForNameservice(ns)
+				}
+			}
+
+			return []string{u.Host}
 		}
 	}
 
-	for _, cn := range clusterNames {
-		delete(nns, cn)
+	if nn, ok := conf["dfs.namenode.rpc-address"]; ok && nn != "" {
+		return []string{nn}
 	}
 
-	if len(nns) == 0 {
+	return nil
+}
+
+// NamenodesForNameservice returns the namenode hosts backing the given
+// nameservice, which must be declared in dfs.nameservices. The returned slice
+// will be sorted and deduped.
+//
+// HA nameservices list their namenodes in dfs.ha.namenodes.<ns>, with an
+// address for each in dfs.namenode.rpc-address.<ns>.<nnid>. Non-HA federated
+// nameservices have a single address in dfs.namenode.rpc-address.<ns>.
+//
+// If the nameservice is not declared or has no addresses, it returns a nil
+// slice.
+func (conf HadoopConf) NamenodesForNameservice(ns string) []string {
+	found := false
+	for _, configured := range conf.nameservices() {
+		if configured == ns {
+			found = true
+			break
+		}
+	}
+
+	if !found {
 		return nil
 	}
 
-	keys := make([]string, 0, len(nns))
-	for k, _ := range nns {
-		keys = append(keys, k)
+	var nns []string
+	if nnids, ok := conf["dfs.ha.namenodes."+ns]; ok {
+		for _, nnid := range strings.Split(nnids, ",") {
+			addr, ok := conf["dfs.namenode.rpc-address."+ns+"."+strings.TrimSpace(nnid)]
+			if ok && addr != "" {
+				nns = append(nns, addr)
+			}
+		}
+	} else if addr, ok := conf["dfs.namenode.rpc-address."+ns]; ok && addr != "" {
+		nns = append(nns, addr)
 	}
 
-	sort.Strings(keys)
-	return keys
+	return dedupeSorted(nns)
+}
+
+// nameservices returns the nameservices declared in dfs.nameservices.
+func (conf HadoopConf) nameservices() []string {
+	var nss []string
+	for _, ns := range strings.Split(conf["dfs.nameservices"], ",") {
+		if ns = strings.TrimSpace(ns); ns != "" {
+			nss = append(nss, ns)
+		}
+	}
+
+	return nss
+}
+
+// dedupeSorted returns the sorted, deduped, non-empty values in addrs, or nil
+// if there are none.
+func dedupeSorted(addrs []string) []string {
+	seen := make(map[string]bool, len(addrs))
+	unique := make([]string, 0, len(addrs))
+
+	for _, addr := range addrs {
+		if addr == "" || seen[addr] {
+			continue
+		}
+
+		seen[addr] = true
+		unique = append(unique, addr)
+	}
+
+	if len(unique) == 0 {
+		return nil
+	}
+
+	sort.Strings(unique)
+	return unique
 }

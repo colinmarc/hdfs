@@ -113,7 +113,9 @@ type ClientOptions struct {
 // on the resulting ClientOptions:
 //
 //   // Determined by fs.defaultFS (or the deprecated fs.default.name), or
-//   // fields beginning with dfs.namenode.rpc-address.
+//   // fields beginning with dfs.namenode.rpc-address. In a federated cluster,
+//   // fs.defaultFS selects one nameservice; to connect to another one, replace
+//   // Addresses with conf.NamenodesForNameservice(ns).
 //   Addresses []string
 //
 //   // Determined by dfs.client.use.datanode.hostname.

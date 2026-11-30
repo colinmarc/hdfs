@@ -10,7 +10,7 @@ The module path is `github.com/colinmarc/hdfs/v2` (this checkout is now `wgzhao/
 
 ## Build and test
 
-Go 1.22+ is required (`go.mod`); CI uses the version declared there.
+Go 1.25+ is required (`go.mod`); CI uses the version declared there.
 
 ```bash
 make                 # same as `make hdfs`: build the ./hdfs CLI

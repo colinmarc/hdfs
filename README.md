@@ -159,7 +159,7 @@ and macOS, `.zip` for Windows), including native Apple Silicon builds.
 Building from source
 --------------------
 
-Go 1.22 or newer is required.
+Go 1.25 or newer is required.
 
     $ git clone https://github.com/wgzhao/hdfs.git
     $ cd hdfs

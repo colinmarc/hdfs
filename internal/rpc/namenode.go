@@ -189,7 +189,11 @@ func (c *NamenodeConnection) resolveConnection() error {
 	}
 
 	if c.conn == nil {
-		return fmt.Errorf("no available namenodes: %s", err)
+		if err == nil {
+			return errors.New("no namenode addresses configured")
+		}
+
+		return fmt.Errorf("no available namenodes: %v", err)
 	}
 
 	return nil

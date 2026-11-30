@@ -134,6 +134,17 @@ OUT
 OUT
 }
 
+@test "ls glob skips branches with missing intermediate directories" {
+  run $HDFS ls /_test_cmd/glob/dir*/dir/*
+  assert_success
+  assert_output <<OUT
+/_test_cmd/glob/dir1/dir/a
+/_test_cmd/glob/dir1/dir/b
+/_test_cmd/glob/dir1/dir/c
+/_test_cmd/glob/dir2/dir/d
+OUT
+}
+
 @test "ls nonexistent blob" {
   run $HDFS ls /_test_cmd/nonexistent*
   assert_failure

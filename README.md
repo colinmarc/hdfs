@@ -3,12 +3,13 @@
 HDFS for Go
 ===========
 
-[![GoDoc](https://godoc.org/github.com/colinmarc/hdfs/web?status.svg)](https://godoc.org/github.com/colinmarc/hdfs/v2) [![build](https://github.com/colinmarc/hdfs/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/colinmarc/hdfs/actions/workflows/tests.yml)
+[![GoDoc](https://godoc.org/github.com/colinmarc/hdfs/web?status.svg)](https://godoc.org/github.com/colinmarc/hdfs/v2) [![build](https://github.com/wgzhao/hdfs/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/wgzhao/hdfs/actions/workflows/tests.yml)
 
-> [!IMPORTANT]
-> Maintainer(s) wanted! If you or your company uses this in production (I don't
-> anymore) and is interested in taking the project over, please get in touch via
-> email.
+> [!NOTE]
+> This project was originally created by Colin Marc and is now maintained by
+> [@wgzhao](https://github.com/wgzhao). The canonical repository is
+> [wgzhao/hdfs](https://github.com/wgzhao/hdfs); the former `colinmarc/hdfs`
+> location redirects here.
 
 This is a native golang client for hdfs. It connects directly to the namenode using
 the protocol buffers API.
@@ -108,7 +109,7 @@ Installing the commandline client
 ---------------------------------
 
 Grab the archive for your platform from the
-[releases page](https://github.com/colinmarc/hdfs/releases) (`.tar.gz` for
+[releases page](https://github.com/wgzhao/hdfs/releases) (`.tar.gz` for
 Linux and macOS, `.zip` for Windows) and unzip it wherever you like.
 
 To configure the client, it looks for your Hadoop configuration
@@ -160,8 +161,8 @@ Building from source
 
 Go 1.22 or newer is required.
 
-    $ git clone https://github.com/wgzhao/hdfs-go.git
-    $ cd hdfs-go
+    $ git clone https://github.com/wgzhao/hdfs.git
+    $ cd hdfs
     $ go build -o hdfs ./cmd/hdfs
 
 To produce a binary for another platform, set `GOOS` and `GOARCH`. For

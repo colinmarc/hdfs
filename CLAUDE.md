@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A native Go client for HDFS. It speaks the Hadoop protobuf RPC protocol directly to the namenode and the data-transfer protocol directly to datanodes — no JVM or Hadoop install is needed at runtime. It also ships the `hdfs` command-line client.
 
-The module path is `github.com/colinmarc/hdfs/v2` (this checkout is the `wgzhao/hdfs-go` fork; upstream is `colinmarc/hdfs`). Use that module path for all internal imports. The protocol is HDFS "Version 9", so it targets Hadoop 2.2.x+ and 3.x.
+The module path is `github.com/colinmarc/hdfs/v2` (this checkout is now `wgzhao/hdfs`, the former `colinmarc/hdfs` repository transferred to the current maintainer; the old `colinmarc/hdfs` URL redirects here). Use that module path for all internal imports. The protocol is HDFS "Version 9", so it targets Hadoop 2.2.x+ and 3.x.
 
 ## Build and test
 

@@ -14,8 +14,10 @@ import (
 //
 // RecoverLease asks the namenode to force-release the lease and close the
 // file, even if the original client is still alive. It returns true if the
-// file is already closed or the lease was recovered successfully. The file
-// must be writable by the current client.
+// file is already closed or the lease was recovered successfully. If the last
+// block still needs recovery, the namenode starts that recovery and returns
+// false; the call should then be retried until it returns true. The file must
+// be writable by the current client.
 func (c *Client) RecoverLease(name string) (bool, error) {
 	req := &hdfs.RecoverLeaseRequestProto{
 		Src:        proto.String(name),

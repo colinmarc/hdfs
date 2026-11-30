@@ -3,6 +3,7 @@ package hdfs
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,9 +46,21 @@ func TestRecoverLeaseUnderConstruction(t *testing.T) {
 	// Let gohdfs2 write to the file so it is allowed to recover the lease.
 	require.NoError(t, client1.Chmod(path, 0666))
 
-	ok, err := client2.RecoverLease(path)
-	require.NoError(t, err)
-	assert.True(t, ok)
+	// The namenode may return false while it recovers the last block, so
+	// retry until the file is closed.
+	var ok bool
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		ok, err = client2.RecoverLease(path)
+		require.NoError(t, err)
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lease recovery did not complete")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 
 	// The lease was released, so another client can now append to the file.
 	writer2, err := client2.Append(path)

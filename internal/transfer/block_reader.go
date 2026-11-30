@@ -141,9 +141,13 @@ func (br *BlockReader) Skip(n int64) error {
 
 		br.stream = nil
 		br.datanodes.recordFailure(err)
+		return err
 	}
 
-	return err
+	// The stream has consumed these bytes too; keep the offset in sync so that
+	// a later failover reconnects at the right position.
+	br.Offset = resultingOffset
+	return nil
 }
 
 // Close implements io.Closer.

@@ -69,6 +69,19 @@ func assertNames(t *testing.T, actual []string, expected ...string) {
 	}
 }
 
+func TestSortEntriesByNameByDefault(t *testing.T) {
+	base := time.Now()
+	entries := makeTestEntries(
+		map[string]time.Time{
+			"c": base.Add(1 * time.Hour),
+			"a": base.Add(-1 * time.Hour),
+			"b": base,
+		},
+		nil)
+
+	assertNames(t, names(sortEntries(lsTimeName, false, entries...)), "a", "b", "c")
+}
+
 func TestSortEntriesByModifiedTime(t *testing.T) {
 	base := time.Now()
 	entries := makeTestEntries(

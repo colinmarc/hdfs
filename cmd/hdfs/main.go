@@ -192,8 +192,11 @@ func main() {
 	case "ls":
 		lsOpts.Parse(argv)
 
-		timeMode := lsTimeModified
-		if *lsc {
+		// Like unix ls: sort by name by default, by time only with -t/-c/-u.
+		timeMode := lsTimeName
+		if *lst {
+			timeMode = lsTimeModified
+		} else if *lsc {
 			timeMode = lsTimeChanged
 		} else if *lsu {
 			timeMode = lsTimeAccess

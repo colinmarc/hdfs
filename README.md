@@ -90,7 +90,8 @@ verbs:
 
 #### Note on `ls` sorting flags
 
-The sorting flags mirror the unix ones:
+Like unix `ls`, entries are sorted by name by default. The sorting flags
+mirror the unix ones:
 
 * `-t`: sort by modification time, newest first
 * `-c`: sort by inode change time (ctime)

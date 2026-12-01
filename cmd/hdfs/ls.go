@@ -17,6 +17,7 @@ import (
 // lsTimeMode controls which timestamp is used for sorting and display, similar
 // to the unix ls flags:
 //
+//	lsTimeName:     no flag (sort by name, like unix ls)
 //	lsTimeModified: -t (sort by modification time; also the fallback for -c)
 //	lsTimeAccess:   -u (sort by access time)
 //	lsTimeChanged:  -c (sort by inode change time; HDFS doesn't expose ctime
@@ -24,7 +25,8 @@ import (
 type lsTimeMode int
 
 const (
-	lsTimeModified lsTimeMode = iota
+	lsTimeName lsTimeMode = iota
+	lsTimeModified
 	lsTimeAccess
 	lsTimeChanged
 )
@@ -152,6 +154,11 @@ func sortEntries(timeMode lsTimeMode, noSort bool, entries ...lsEntry) []lsEntry
 	}
 
 	sort.SliceStable(entries, func(i, j int) bool {
+		if timeMode == lsTimeName {
+			return entries[i].name < entries[j].name
+		}
+
+		// Newest first, like unix ls -t.
 		ti, tj := entryTime(entries[i], timeMode), entryTime(entries[j], timeMode)
 		if accessTimeUnavailable || timeMode == lsTimeChanged {
 			ti, tj = entries[i].info.ModTime(), entries[j].info.ModTime()

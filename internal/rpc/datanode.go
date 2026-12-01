@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	hadoop "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_common"
@@ -186,10 +187,25 @@ func (c *DatanodeConnection) doDatanodeHandshake(options DatanodeConnectionOptio
 		}
 	}
 
+	// On secure clusters the datanode authenticates the connection with a
+	// block access token, whose identity is the short name computed by the
+	// namenode from the requesting user (UserGroupInformation.getShortUserName,
+	// i.e. the first component of a "user/host@REALM" principal under the
+	// default auth_to_local rules). The datanode rejects the connection as a
+	// proxy-user violation if the effective user in the connection context
+	// doesn't match, and it additionally fails to resolve names that carry a
+	// host component but no realm (KerberosName$NoMatchingRule). The Java
+	// client sends ugi.getShortName() for token-authenticated IPC
+	// connections, so do the same.
+	user := options.User
+	if idx := strings.Index(user, "/"); idx >= 0 {
+		user = user[:idx]
+	}
+
 	rrh := newRPCRequestHeader(handshakeCallID, c.ClientID)
 	cc := &hadoop.IpcConnectionContextProto{
 		UserInfo: &hadoop.UserInformationProto{
-			EffectiveUser: proto.String(options.User),
+			EffectiveUser: proto.String(user),
 		},
 		Protocol: proto.String(datanodeProtocolClass),
 	}

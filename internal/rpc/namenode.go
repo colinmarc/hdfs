@@ -41,6 +41,7 @@ type NamenodeConnection struct {
 	kerberosClient               *krb.Client
 	kerberosServicePrincipleName string
 	kerberosRealm                string
+	delegationToken              *hadoop.TokenProto
 
 	dialFunc     func(ctx context.Context, network, addr string) (net.Conn, error)
 	readTimeout  time.Duration
@@ -84,6 +85,11 @@ type NamenodeConnectionOptions struct {
 	// setup (for example: 'nn/_HOST@EXAMPLE.COM'). It is required if
 	// KerberosClient is provided.
 	KerberosServicePrincipleName string
+	// Token is an HDFS delegation token (e.g. loaded from the
+	// HADOOP_TOKEN_FILE_LOCATION file). If provided, the connection
+	// authenticates with the SASL TOKEN (DIGEST-MD5) mechanism instead of
+	// kerberos, and User must be set to the token's owner.
+	Token *hadoop.TokenProto
 }
 
 type namenodeHost struct {
@@ -103,7 +109,11 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 
 	var user, realm string
 	user = options.User
-	if options.KerberosClient != nil {
+	if options.Token != nil {
+		// The effective user is the owner of the token, regardless of the
+		// local user or a configured kerberos principal.
+		user = options.User
+	} else if options.KerberosClient != nil {
 		creds := options.KerberosClient.Credentials
 		user = creds.UserName()
 		realm = creds.Realm()
@@ -122,6 +132,7 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 		kerberosClient:               options.KerberosClient,
 		kerberosServicePrincipleName: options.KerberosServicePrincipleName,
 		kerberosRealm:                realm,
+		delegationToken:              options.Token,
 
 		dialFunc:     options.DialFunc,
 		readTimeout:  options.ReadTimeout,
@@ -280,8 +291,8 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 // |  Auth protocol, 1 byte (Auth method None = 0x00)          |
 // +-----------------------------------------------------------+
 //
-//  If the auth protocol is something other than 'none', the authentication
-//  handshake happens here. Otherwise, everything can be sent as one packet.
+//	If the auth protocol is something other than 'none', the authentication
+//	handshake happens here. Otherwise, everything can be sent as one packet.
 //
 // +-----------------------------------------------------------+
 // |  uint32 length of the next two parts                      |
@@ -293,7 +304,11 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 func (c *NamenodeConnection) doNamenodeHandshake() error {
 	authProtocol := noneAuthProtocol
 	kerberos := false
-	if c.kerberosClient != nil {
+	token := false
+	if c.delegationToken != nil {
+		authProtocol = saslAuthProtocol
+		token = true
+	} else if c.kerberosClient != nil {
 		authProtocol = saslAuthProtocol
 		kerberos = true
 	}
@@ -308,7 +323,12 @@ func (c *NamenodeConnection) doNamenodeHandshake() error {
 		return err
 	}
 
-	if kerberos {
+	if token {
+		err = c.doTokenHandshake()
+		if err != nil {
+			return fmt.Errorf("SASL handshake: %s", err)
+		}
+	} else if kerberos {
 		err = c.doKerberosHandshake()
 		if err != nil {
 			return fmt.Errorf("SASL handshake: %s", err)

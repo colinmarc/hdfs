@@ -205,6 +205,29 @@ Kerberos installation uses different locations, for example:
 macOS may keep Kerberos credentials in an in-memory `API:` cache by default;
 point `KRB5CCNAME` at a `FILE:` ccache in that case.
 
+Using the commandline client with a delegation token
+----------------------------------------------------
+
+On kerberized clusters where repeated `kinit` round-trips are impractical
+(for example, inside long-running jobs or CI), you can authenticate with an
+HDFS delegation token instead. Obtain one from the cluster (for example with
+`hdfs fetchdt`), then point `HADOOP_TOKEN_FILE_LOCATION` at the token file:
+
+    $ hdfs fetchdt /tmp/dt.token
+    $ export HADOOP_TOKEN_FILE_LOCATION=/tmp/dt.token
+    $ hdfs ls /
+
+The token is used for both namenode authentication (SASL DIGEST-MD5) and
+datanode block access. The client renews the token automatically in the
+background (at half its remaining lifetime), so a token fetched once stays
+valid across the lifetime of a long-running process, up to the cluster's
+`dfs.namenode.delegation.token.max-lifetime`.
+
+Tokens are also available to library users: pass `ClientOptions.Token`
+directly, or create/renew/cancel tokens programmatically with
+`Client.GetDelegationToken`, `Client.RenewDelegationToken` and
+`Client.CancelDelegationToken`.
+
 Development and testing
 -----------------------
 

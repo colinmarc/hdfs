@@ -410,11 +410,6 @@ func (f *FileReader) Close() error {
 func (c *Client) datanodeReplicaVisibleLength(block *hdfs.LocatedBlockProto) (int64, error) {
 	var lastErr error
 
-	// The datanode's IPC server only performs SASL authentication on secure
-	// clusters. Note that a block token is present even on unsecure ones (it
-	// is a dummy token), so the cluster's security state is what decides.
-	secure := c.options.KerberosClient != nil || c.options.Token != nil
-
 	for _, loc := range block.GetLocs() {
 		var address string
 		if c.options.UseDatanodeHostname {
@@ -423,16 +418,23 @@ func (c *Client) datanodeReplicaVisibleLength(block *hdfs.LocatedBlockProto) (in
 			address = fmt.Sprintf("%s:%d", loc.GetId().GetIpAddr(), loc.GetId().GetIpcPort())
 		}
 
+		// Always pass the block token through. Mirroring the Java client
+		// (Client.Connection: "try SASL if security is enabled or if the ugi
+		// contains tokens"), the datanode IPC connection is SASL-
+		// authenticated with the block token whenever one is available,
+		// regardless of the cluster's authentication type. Block tokens are
+		// present even on unsecure clusters, and on clusters with block
+		// access tokens enabled the datanode requires the token identifier
+		// to arrive via SASL for its access checks to pass. The handshake
+		// falls back to an unauthenticated connection when the datanode
+		// rejects SASL (block access tokens disabled).
 		options := rpc.DatanodeConnectionOptions{
 			Address:      address,
 			User:         c.namenode.User,
+			BlockToken:   block.GetBlockToken(),
 			DialFunc:     c.options.DatanodeDialFunc,
 			ReadTimeout:  c.options.NamenodeReadTimeout,
 			WriteTimeout: c.options.NamenodeWriteTimeout,
-		}
-
-		if secure {
-			options.BlockToken = block.GetBlockToken()
 		}
 
 		conn, err := rpc.NewDatanodeConnection(options)

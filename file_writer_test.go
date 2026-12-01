@@ -266,6 +266,8 @@ func TestFileWriteSync(t *testing.T) {
 
 	// Now exercise repeated syncs, including data that spans a full packet
 	// (so Sync must sync packets that were already sent without the flag).
+	// Each round opens a fresh reader, which fetches new block locations
+	// and queries the datanode for the visible length of the last block.
 	for i := 0; i < 5; i++ {
 		s := strings.Repeat("t", rand.Intn(70000)+1024) + "\n"
 		expected += s
@@ -277,11 +279,14 @@ func TestFileWriteSync(t *testing.T) {
 		err = writer.Sync()
 		require.NoError(t, err, "sync #%d", i)
 
-		// The synced length should be visible via the namenode (modulo the
-		// slight lag in block reports).
-		fi, err := client.Stat("/_test/create/sync.txt")
-		require.NoError(t, err, "stat #%d", i)
-		assert.EqualValues(t, len(expected), fi.Size(), "stat #%d", i)
+		syncedReader, err := client.Open("/_test/create/sync.txt")
+		require.NoError(t, err, "open #%d", i)
+
+		synced, err := ioutil.ReadAll(syncedReader)
+		syncedReader.Close()
+		require.NoError(t, err, "read #%d", i)
+		assert.Equal(t, len(expected), len(synced), "read #%d", i)
+		assert.Equal(t, expected, string(synced), "read #%d", i)
 	}
 
 	assertClose(t, writer)

@@ -258,9 +258,11 @@ func (f *FileWriter) Flush() error {
 // the network, and can return a timeout error if a deadline has been set.
 //
 // Note that Sync does not call the namenode's fsync RPC (i.e. it is hflush,
-// not hsync): the data is acknowledged by all datanodes and readable by other
-// clients, but the namenode learns the new block length via datanode block
-// reports, which may lag a moment behind. For fsync semantics, use Hsync.
+// not hsync): the data is acknowledged by all datanodes and visible to new
+// readers (this library's FileReader queries the datanode for the visible
+// length of the last block, like the Java client does), but the namenode's
+// view of the file length — as returned by Stat, for example — only updates
+// on Hsync or Close. For fsync semantics, use Hsync.
 //
 // Even immediately after a call to Sync, it is still necessary to call Close
 // once all data has been written.

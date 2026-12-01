@@ -158,17 +158,49 @@ func (c *DatanodeConnection) setTimeout() error {
 }
 
 // doDatanodeHandshake performs the connection handshake: the "hrpc" header,
-// SASL token authentication if a block token is provided, and the connection
+// SASL token authentication if a block token is available, and the connection
 // context.
 func (c *DatanodeConnection) doDatanodeHandshake(options DatanodeConnectionOptions) error {
-	authProtocol := noneAuthProtocol
-	if options.BlockToken != nil {
-		authProtocol = saslAuthProtocol
+	// Mirror the Java client's IPC behavior, which attempts SASL whenever
+	// the connection carries a token, regardless of the cluster's
+	// authentication type (Client.Connection: "try SASL if security is
+	// enabled or if the ugi contains tokens"). Block tokens are attached to
+	// located blocks even on unsecure clusters, and the datanode requires
+	// the token identifier to arrive via SASL: its access checks (e.g.
+	// getReplicaVisibleLength on block-token-enabled clusters) count the
+	// BlockTokenIdentifiers in the connection's UGI, which only the SASL
+	// path populates.
+	if options.BlockToken != nil && len(options.BlockToken.GetIdentifier()) > 0 {
+		err := c.authenticatedHandshake(options)
+		if err == nil {
+			return nil
+		}
+
+		// Clusters with block access tokens disabled reject the SASL
+		// handshake outright by closing the connection; retry
+		// unauthenticated on a fresh connection.
+		c.conn.Close()
+		conn, dialErr := c.dialFunc(context.Background(), "tcp", options.Address)
+		if dialErr != nil {
+			return fmt.Errorf("SASL handshake: %s", err)
+		}
+
+		c.conn = conn
+		if err := c.setTimeout(); err != nil {
+			conn.Close()
+			return err
+		}
 	}
 
+	return c.unauthenticatedHandshake(options)
+}
+
+// authenticatedHandshake performs the SASL TOKEN (DIGEST-MD5) handshake with
+// the block access token and sends the connection context.
+func (c *DatanodeConnection) authenticatedHandshake(options DatanodeConnectionOptions) error {
 	rpcHeader := []byte{
 		0x68, 0x72, 0x70, 0x63, // "hrpc"
-		rpcVersion, serviceClass, authProtocol,
+		rpcVersion, serviceClass, saslAuthProtocol,
 	}
 
 	_, err := c.conn.Write(rpcHeader)
@@ -176,27 +208,51 @@ func (c *DatanodeConnection) doDatanodeHandshake(options DatanodeConnectionOptio
 		return err
 	}
 
-	if authProtocol == saslAuthProtocol {
-		wrappedTransport, err := datanodeTokenHandshake(c.conn, c.ClientID, options.BlockToken)
-		if err != nil {
-			return fmt.Errorf("SASL handshake: %s", err)
-		}
-
-		if wrappedTransport != nil {
-			c.transport = wrappedTransport
-		}
+	wrappedTransport, err := datanodeTokenHandshake(c.conn, c.ClientID, options.BlockToken)
+	if err != nil {
+		return err
 	}
 
-	// On secure clusters the datanode authenticates the connection with a
-	// block access token, whose identity is the short name computed by the
-	// namenode from the requesting user (UserGroupInformation.getShortUserName,
-	// i.e. the first component of a "user/host@REALM" principal under the
-	// default auth_to_local rules). The datanode rejects the connection as a
-	// proxy-user violation if the effective user in the connection context
-	// doesn't match, and it additionally fails to resolve names that carry a
-	// host component but no realm (KerberosName$NoMatchingRule). The Java
-	// client sends ugi.getShortName() for token-authenticated IPC
-	// connections, so do the same.
+	if wrappedTransport != nil {
+		c.transport = wrappedTransport
+	}
+
+	// With token authentication the connection context carries no user
+	// information at all (ProtoUtil.makeIpcConnectionContext): the SASL
+	// exchange itself establishes both the real and the effective user, and
+	// the datanode derives them from the authenticated token identifier.
+	rrh := newRPCRequestHeader(handshakeCallID, c.ClientID)
+	cc := &hadoop.IpcConnectionContextProto{
+		Protocol: proto.String(datanodeProtocolClass),
+	}
+
+	packet, err := makeRPCPacket(rrh, cc)
+	if err != nil {
+		return err
+	}
+
+	_, err = c.conn.Write(packet)
+	return err
+}
+
+// unauthenticatedHandshake performs the handshake without SASL authentication.
+func (c *DatanodeConnection) unauthenticatedHandshake(options DatanodeConnectionOptions) error {
+	rpcHeader := []byte{
+		0x68, 0x72, 0x70, 0x63, // "hrpc"
+		rpcVersion, serviceClass, noneAuthProtocol,
+	}
+
+	_, err := c.conn.Write(rpcHeader)
+	if err != nil {
+		return err
+	}
+
+	// The datanode resolves the effective user in the connection context
+	// through KerberosName (User.<init>), which fails for names that carry a
+	// host component but no realm (e.g. "user/host" as returned by gokrb5's
+	// Credentials.UserName()). Under the default auth_to_local rules the
+	// short name is the first component of the principal, so strip the host
+	// part the same way the Java client's ugi.getShortName() does.
 	user := options.User
 	if idx := strings.Index(user, "/"); idx >= 0 {
 		user = user[:idx]

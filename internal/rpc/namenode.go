@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"time"
 
@@ -118,15 +117,6 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 		creds := options.KerberosClient.Credentials
 		user = creds.UserName()
 		realm = creds.Realm()
-
-		// Hadoop uses the bare username as the effective user: the short
-		// name of the kerberos principal, without any host component and
-		// realm (e.g. "gohdfs1" for "gohdfs1/localhost@EXAMPLE.COM"). The
-		// full name gets baked into block token identifiers by the namenode,
-		// which datanodes then fail to resolve.
-		if idx := strings.Index(user, "/"); idx >= 0 {
-			user = user[:idx]
-		}
 	} else if user == "" {
 		return nil, errors.New("user not specified")
 	}

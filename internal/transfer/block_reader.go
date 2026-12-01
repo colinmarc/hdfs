@@ -90,6 +90,9 @@ func (br *BlockReader) Read(b []byte) (int, error) {
 				br.datanodes.recordFailure(err)
 				continue
 			}
+
+			// A successful connection means this node is healthy again.
+			br.datanodes.clearFailure()
 		}
 
 		// Then, try to read. If we fail here after reading some bytes, we return

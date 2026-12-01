@@ -58,12 +58,17 @@ type blockWriteStream struct {
 	packets chan int
 	seqno   int
 
-	ackError        error
-	acksDone        chan struct{}
-	lastPacketSeqno int
+	ackMu          sync.Mutex
+	ackError       error
+	acksDone       chan struct{}
+	lastAckedSeqno int
 
 	heartbeats chan struct{}
 	writeLock  sync.Mutex
+
+	// stopped is guarded by writeLock. It makes the shutdown path idempotent so
+	// finish() and abort() can never close the same channel twice.
+	stopped bool
 }
 
 type outboundPacket struct {
@@ -81,7 +86,8 @@ type ackError struct {
 }
 
 func (ae ackError) Error() string {
-	return fmt.Sprintf("Ack error from datanode: %s", ae.status.String())
+	return fmt.Sprintf("Ack error from datanode %d (seqno %d): %s",
+		ae.pipelineIndex, ae.seqno, ae.status.String())
 }
 
 var ErrInvalidSeqno = errors.New("invalid ack sequence number")
@@ -140,46 +146,81 @@ func (s *blockWriteStream) Write(b []byte) (int, error) {
 // packet signifying the end of the block.
 func (s *blockWriteStream) finish() error {
 	if s.closed {
-		return nil
+		// abort() (or a previous finish) already tore the stream down.
+		return s.getAckError()
 	}
+
+	var writeErr error
+	if s.getAckError() == nil {
+		if err := s.flush(true); err != nil {
+			writeErr = err
+		} else {
+			// The last packet has no data; it's just a marker that the block is
+			// finished.
+			lastPacket := outboundPacket{
+				seqno:     s.seqno,
+				offset:    s.offset,
+				last:      true,
+				checksums: []byte{},
+				data:      []byte{},
+			}
+
+			// Guard the send against a concurrent abort so we never write to a
+			// closed packets channel.
+			s.writeLock.Lock()
+			if !s.stopped {
+				s.packets <- lastPacket.seqno
+				if err := s.writePacket(lastPacket); err != nil {
+					writeErr = err
+				}
+			}
+			s.writeLock.Unlock()
+		}
+	}
+
+	if err := s.shutdown(false); err != nil {
+		return err
+	}
+
+	return writeErr
+}
+
+// abort gives up on the stream immediately. Unlike finish(), it closes the
+// underlying connection first so the ack goroutine cannot stay blocked in a
+// socket read forever (the datanode may have died without sending an ack).
+func (s *blockWriteStream) abort(err error) error {
+	if err == nil {
+		err = io.ErrClosedPipe
+	}
+	s.setAckError(err)
+	return s.shutdown(true)
+}
+
+// shutdown stops the heartbeat goroutine, optionally closes the connection,
+// closes the packets channel and waits for the ack goroutine to exit. It is
+// idempotent and is the single place where those channels are closed.
+func (s *blockWriteStream) shutdown(closeConn bool) error {
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+
+	if s.stopped {
+		return s.getAckError()
+	}
+	s.stopped = true
 	s.closed = true
 
-	// Stop sending heartbeats.
 	close(s.heartbeats)
 
-	if err := s.getAckError(); err != nil {
-		return err
+	if closeConn {
+		if c, ok := s.conn.(io.Closer); ok {
+			_ = c.Close()
+		}
 	}
 
-	if err := s.flush(true); err != nil {
-		return err
-	}
-
-	// The last packet has no data; it's just a marker that the block is finished.
-	lastPacket := outboundPacket{
-		seqno:     s.seqno,
-		offset:    s.offset,
-		last:      true,
-		checksums: []byte{},
-		data:      []byte{},
-	}
-	s.packets <- lastPacket.seqno
-
-	err := s.writePacket(lastPacket)
-	if err != nil {
-		return err
-	}
-
-	// Wait for the ack loop to finish.
 	close(s.packets)
 	<-s.acksDone
 
-	// Check one more time for any ack errors.
-	if err := s.getAckError(); err != nil {
-		return err
-	}
-
-	return nil
+	return s.getAckError()
 }
 
 // flush parcels out the buffered bytes into packets, which it then flushes to
@@ -264,7 +305,7 @@ Acks:
 			ack := &hdfs.PipelineAckProto{}
 			err := readPrefixedMessage(reader, ack)
 			if err != nil {
-				s.ackError = err
+				s.setAckError(err)
 				break Acks
 			}
 
@@ -272,7 +313,7 @@ Acks:
 
 			for i, status := range ack.GetReply() {
 				if status != hdfs.Status_SUCCESS {
-					s.ackError = ackError{status: status, seqno: seqno, pipelineIndex: i}
+					s.setAckError(ackError{status: status, seqno: seqno, pipelineIndex: i})
 					break Acks
 				}
 			}
@@ -283,9 +324,15 @@ Acks:
 		}
 
 		if seqno != p {
-			s.ackError = ErrInvalidSeqno
+			s.setAckError(ErrInvalidSeqno)
 			break Acks
 		}
+
+		// Record the highest seqno acknowledged by the entire pipeline. A later
+		// recovery attempt needs to know where to replay packets from.
+		s.ackMu.Lock()
+		s.lastAckedSeqno = p
+		s.ackMu.Unlock()
 	}
 
 	// Once we've seen an error, just keep reading packets off the channel (but
@@ -295,16 +342,33 @@ Acks:
 	}
 }
 
-func (s *blockWriteStream) getAckError() error {
-	select {
-	case <-s.acksDone:
-		if s.ackError != nil {
-			return s.ackError
-		}
-	default:
-	}
+// setAckError records the first ack failure. It is called from the ack
+// goroutine, so the error must be visible to writers before that goroutine
+// exits; waiting for acksDone would delay the failure until finish().
+func (s *blockWriteStream) setAckError(err error) {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
 
-	return nil
+	if s.ackError == nil {
+		s.ackError = err
+	}
+}
+
+func (s *blockWriteStream) getAckError() error {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+
+	return s.ackError
+}
+
+// getLastAckedSeqno returns the highest packet seqno acknowledged by the whole
+// pipeline so far, or 0 if none has been acked. It is safe to call while the
+// ack goroutine is running.
+func (s *blockWriteStream) getLastAckedSeqno() int {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+
+	return s.lastAckedSeqno
 }
 
 // A packet for the datanode:

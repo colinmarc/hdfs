@@ -19,6 +19,20 @@ func IsErrReplicating(err error) bool {
 	return ok && pe.Err == ErrReplicating
 }
 
+// ErrWritePipelineFailed indicates that the datanode write pipeline failed and
+// the file's last block is only partially replicated. A FileWriter that returns
+// this error is permanently unusable: call Abandon (or remove the file) rather
+// than Close, which would otherwise mark a truncated file as complete.
+//
+// Use IsErrWritePipelineFailed to test for it, since the error may be wrapped.
+var ErrWritePipelineFailed = transfer.ErrWritePipelineFailed
+
+// IsErrWritePipelineFailed reports whether err, or any error it wraps, is a
+// write pipeline failure.
+func IsErrWritePipelineFailed(err error) bool {
+	return errors.Is(err, transfer.ErrWritePipelineFailed)
+}
+
 // A FileWriter represents a writer for an open file in HDFS. It implements
 // Writer and Closer, and can only be used for writes. For reads, see
 // FileReader and Client.Open.
@@ -31,6 +45,13 @@ type FileWriter struct {
 
 	blockWriter *transfer.BlockWriter
 	deadline    time.Time
+
+	// failure is set once a write pipeline fails. While non-nil, Write, Flush
+	// and Close fail fast, and Close never asks the namenode to complete the
+	// file (which would leave a truncated file that looks healthy).
+	failure error
+	// abandoned is set after Abandon succeeds; the writer is then unusable.
+	abandoned bool
 }
 
 // Create opens a new file in HDFS with the default replication, block size,
@@ -179,10 +200,16 @@ func (f *FileWriter) SetDeadline(t time.Time) error {
 // of this, it is important that Close is called after all data has been
 // written.
 func (f *FileWriter) Write(b []byte) (int, error) {
+	if f.abandoned {
+		return 0, &os.PathError{Op: "write", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return 0, f.failure
+	}
+
 	if f.blockWriter == nil {
-		err := f.startNewBlock()
-		if err != nil {
-			return 0, err
+		if err := f.startNewBlock(); err != nil {
+			return 0, f.recordFailure(err)
 		}
 	}
 
@@ -195,7 +222,7 @@ func (f *FileWriter) Write(b []byte) (int, error) {
 		}
 
 		if err != nil {
-			return off, err
+			return off, f.recordFailure(err)
 		}
 	}
 
@@ -206,8 +233,15 @@ func (f *FileWriter) Write(b []byte) (int, error) {
 // a call to Flush, it is still necessary to call Close once all data has been
 // written.
 func (f *FileWriter) Flush() error {
+	if f.abandoned {
+		return &os.PathError{Op: "flush", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return f.failure
+	}
+
 	if f.blockWriter != nil {
-		return f.blockWriter.Flush()
+		return f.recordFailure(f.blockWriter.Flush())
 	}
 
 	return nil
@@ -224,7 +258,22 @@ func (f *FileWriter) Flush() error {
 // on its own) or to call Close multiple times until it completes without an
 // error. The Java client, for context, always chooses to retry, with
 // exponential backoff.
+//
+// If the write pipeline failed, Close returns an error wrapping
+// ErrWritePipelineFailed and deliberately does NOT complete the file: the last
+// block is only partially replicated. Call Abandon to drop the incomplete
+// block, then remove the file or retry with a fresh writer.
 func (f *FileWriter) Close() error {
+	if f.abandoned {
+		return &os.PathError{Op: "close", Path: f.name, Err: os.ErrClosed}
+	}
+	// A failed pipeline must never be "completed". The last block is only
+	// partially replicated, so asking the namenode to complete the file would
+	// produce a truncated file that looks healthy.
+	if f.failure != nil {
+		return f.failure
+	}
+
 	var lastBlock *hdfs.ExtendedBlockProto
 	if f.blockWriter != nil {
 		lastBlock = f.blockWriter.Block.GetB()
@@ -232,7 +281,7 @@ func (f *FileWriter) Close() error {
 		// Close the blockWriter, flushing any buffered packets.
 		err := f.finalizeBlock()
 		if err != nil {
-			return err
+			return f.recordFailure(err)
 		}
 	}
 
@@ -251,6 +300,61 @@ func (f *FileWriter) Close() error {
 		return &os.PathError{"create", f.name, ErrReplicating}
 	}
 
+	return nil
+}
+
+// recordFailure marks the writer unusable when err is a pipeline failure, and
+// returns err unchanged so call sites can simply wrap their returns with it.
+func (f *FileWriter) recordFailure(err error) error {
+	if err != nil && f.failure == nil && errors.Is(err, transfer.ErrWritePipelineFailed) {
+		f.failure = err
+	}
+
+	return err
+}
+
+// Abandon gives up the block currently being written, rolling the file back to
+// the last fully finalized block. It is meant to be called after Write, Flush
+// or Close returns an error wrapping ErrWritePipelineFailed.
+//
+// The namenode drops the incomplete block, so no partially replicated data is
+// left in the file. The file itself stays under construction (its lease is
+// still held by this client); the caller can Append again on the same Client,
+// call Client.RecoverLease to close it, or Client.Remove to delete it.
+//
+// Local state is discarded before the namenode call, so if Abandon itself
+// fails the block may still be registered on the namenode until the lease is
+// recovered or expires.
+//
+// After a successful Abandon the FileWriter is permanently unusable.
+func (f *FileWriter) Abandon() error {
+	if f.abandoned {
+		return &os.PathError{Op: "abandon", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.blockWriter == nil {
+		return &os.PathError{Op: "abandon", Path: f.name, Err: errors.New("no block in flight to abandon")}
+	}
+
+	// Drop local state first so no socket or goroutine survives, even if the
+	// namenode rejects the request.
+	block := f.blockWriter.Block.GetB()
+	f.blockWriter.Abort()
+	f.blockWriter = nil
+
+	req := &hdfs.AbandonBlockRequestProto{
+		B:      block,
+		Src:    proto.String(f.name),
+		Holder: proto.String(f.client.namenode.ClientName),
+		FileId: f.fileId,
+	}
+	resp := &hdfs.AbandonBlockResponseProto{}
+
+	if err := f.client.namenode.Execute("abandonBlock", req, resp); err != nil {
+		return &os.PathError{Op: "abandon", Path: f.name, Err: interpretException(err)}
+	}
+
+	f.abandoned = true
+	f.failure = nil
 	return nil
 }
 

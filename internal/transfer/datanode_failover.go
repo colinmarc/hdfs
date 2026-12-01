@@ -33,6 +33,20 @@ func (df *datanodeFailover) recordFailure(err error) {
 	df.err = err
 }
 
+// clearFailure drops the recorded failure for the datanode we just used
+// successfully. Failures are only hints for ordering candidates; they should
+// not permanently demote a node that has recovered.
+func (df *datanodeFailover) clearFailure() {
+	if df.currentDatanode == "" {
+		return
+	}
+
+	datanodeFailuresLock.Lock()
+	defer datanodeFailuresLock.Unlock()
+
+	delete(datanodeFailures, df.currentDatanode)
+}
+
 func (df *datanodeFailover) next() string {
 	if df.numRemaining() == 0 {
 		return ""

@@ -32,32 +32,43 @@ func makePrefixedMessage(msg proto.Message) ([]byte, error) {
 }
 
 func readPrefixedMessage(r io.Reader, msg proto.Message) error {
-	varintBytes := make([]byte, binary.MaxVarintLen32)
-	n, err := io.ReadAtLeast(r, varintBytes, binary.MaxVarintLen32)
-	if err == io.EOF {
-		return io.ErrUnexpectedEOF
-	} else if err != nil {
-		return err
+	// Read the varint length prefix a byte at a time. Reading a fixed
+	// MaxVarintLen32 window would block on valid short messages (for example a
+	// BlockOpResponseProto carrying only a status), because io.ReadAtLeast
+	// would wait for bytes the datanode never sends.
+	const maxResponseSize = 64 << 20 // 64 MiB
+
+	var respLength uint64
+	var shift uint
+	var one [1]byte
+	for {
+		if _, err := io.ReadFull(r, one[:]); err != nil {
+			if err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+
+		b := one[0]
+		if shift >= 64 {
+			return errInvalidResponse
+		}
+		respLength |= uint64(b&0x7f) << shift
+		if b&0x80 == 0 {
+			break
+		}
+		shift += 7
 	}
 
-	respLength, varintLength := binary.Uvarint(varintBytes)
-
-	// The latter case happens if the datanode sent us an empty message, and
-	// it we read too many bytes from the conn (i.e., we read bytes from the
-	// next message). Since we can't put them back in the pipe, this is
-	// irreperable. We could avoid this by reading one byte at a time until we
-	// have a varint, but in practice this shouldn't happen anyway.
-	if varintLength < 1 || varintLength+int(respLength) < n {
+	if respLength > maxResponseSize {
 		return errInvalidResponse
 	}
 
-	// We may have grabbed too many bytes when reading the varint.
-	respBytes := make([]byte, respLength)
-	extraLength := copy(respBytes, varintBytes[varintLength:])
-	_, err = io.ReadFull(r, respBytes[extraLength:])
-	if err == io.EOF {
-		return io.ErrUnexpectedEOF
-	} else if err != nil {
+	respBytes := make([]byte, int(respLength))
+	if _, err := io.ReadFull(r, respBytes); err != nil {
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	}
 

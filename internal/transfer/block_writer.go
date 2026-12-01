@@ -42,6 +42,11 @@ type BlockWriter struct {
 	deadline time.Time
 	stream   *blockWriteStream
 	closed   bool
+
+	// Once a write/ack failure makes the pipeline unusable, failed is set and
+	// failure holds the *PipelineError returned by every subsequent call.
+	failed  bool
+	failure error
 }
 
 // SetDeadline sets the deadline for future Write, Flush, and Close calls. A
@@ -58,12 +63,17 @@ func (bw *BlockWriter) SetDeadline(t time.Time) error {
 
 // Write implements io.Writer.
 //
-// Unlike BlockReader, BlockWriter currently has no ability to recover from
-// write failures (timeouts, datanode failure, etc). Once it returns an error
-// from Write or Close, it may be in an invalid state.
-//
-// This will hopefully be fixed in a future release.
+// Unlike BlockReader, BlockWriter cannot recover a failed write pipeline. Once
+// Write, Flush or Close returns an error wrapping ErrWritePipelineFailed, the
+// writer is permanently unusable and must be discarded. In particular the
+// caller must not ask the namenode to complete the file: the last block is
+// only partially replicated, and closing it would leave a truncated file that
+// looks healthy. Use FileWriter.Abandon (or remove the file) instead.
 func (bw *BlockWriter) Write(b []byte) (int, error) {
+	if bw.failed {
+		return 0, bw.failure
+	}
+
 	var blockFull bool
 	if bw.Offset >= bw.BlockSize {
 		return 0, ErrEndOfBlock
@@ -73,27 +83,87 @@ func (bw *BlockWriter) Write(b []byte) (int, error) {
 	}
 
 	if bw.stream == nil {
-		err := bw.connectNext()
-		// TODO: handle failures, set up recovery pipeline
-		if err != nil {
-			return 0, err
+		// TODO: on failure, set up a recovery pipeline instead of giving up.
+		if err := bw.connectNext(); err != nil {
+			return 0, bw.fail(err)
 		}
 	}
 
-	// TODO: handle failures, set up recovery pipeline
 	n, err := bw.stream.Write(b)
 	bw.Offset += int64(n)
-	if err == nil && blockFull {
+	if err != nil {
+		return n, bw.fail(err)
+	}
+
+	if blockFull {
 		err = ErrEndOfBlock
 	}
 
 	return n, err
 }
 
+// Abort stops the writer immediately, discarding any buffered data and without
+// sending the final packet. The block is left incomplete on the datanodes; the
+// caller must arrange for the namenode to abandon or recover it. Abort is
+// idempotent and leaves the writer permanently unusable.
+func (bw *BlockWriter) Abort() {
+	if bw.failed {
+		return
+	}
+	bw.failed = true
+	bw.closed = true
+
+	err := errors.New("block abandoned")
+	if bw.stream != nil {
+		_ = bw.stream.abort(err)
+		bw.stream = nil
+	}
+	if bw.conn != nil {
+		_ = bw.conn.Close()
+		bw.conn = nil
+	}
+
+	bw.failure = &PipelineError{PipelineIndex: -1, Err: err}
+}
+
+// fail marks the writer unusable, wraps the cause in a *PipelineError, and
+// tears the stream down so the heartbeat and ack goroutines cannot leak when
+// the caller abandons the writer without calling Close.
+func (bw *BlockWriter) fail(err error) error {
+	if bw.failed {
+		return bw.failure
+	}
+	bw.failed = true
+
+	seqno := 0
+	if bw.stream != nil {
+		seqno = bw.stream.getLastAckedSeqno()
+		_ = bw.stream.abort(err)
+		bw.stream = nil
+	}
+	if bw.conn != nil {
+		_ = bw.conn.Close()
+		bw.conn = nil
+	}
+
+	bw.failure = &PipelineError{
+		PipelineIndex: pipelineIndexFromError(err),
+		Seqno:         seqno,
+		Err:           err,
+	}
+	return bw.failure
+}
+
 // Flush flushes any unwritten packets out to the datanode.
 func (bw *BlockWriter) Flush() error {
+	if bw.failed {
+		return bw.failure
+	}
+
 	if bw.stream != nil {
-		return bw.stream.flush(true)
+		if err := bw.stream.flush(true); err != nil {
+			return bw.fail(err)
+		}
 	}
 
 	return nil
@@ -103,16 +173,19 @@ func (bw *BlockWriter) Flush() error {
 // datanode, and sends a final packet indicating the end of the block. The
 // block must still be finalized with the namenode.
 func (bw *BlockWriter) Close() error {
+	if bw.failed {
+		return bw.failure
+	}
+
 	bw.closed = true
 	if bw.conn != nil {
 		defer bw.conn.Close()
 	}
 
 	if bw.stream != nil {
-		// TODO: handle failures, set up recovery pipeline
-		err := bw.stream.finish()
-		if err != nil {
-			return err
+		// TODO: on failure, set up a recovery pipeline instead of giving up.
+		if err := bw.stream.finish(); err != nil {
+			return bw.fail(err)
 		}
 	}
 
@@ -130,6 +203,15 @@ func (bw *BlockWriter) connectNext() error {
 	if err != nil {
 		return err
 	}
+
+	// Handshake failures must not leak the socket. Ownership transfers to
+	// bw.conn only once the datanode has accepted the write request.
+	handshakeOK := false
+	defer func() {
+		if !handshakeOK {
+			_ = conn.Close()
+		}
+	}()
 
 	err = conn.SetDeadline(bw.deadline)
 	if err != nil {
@@ -150,6 +232,7 @@ func (bw *BlockWriter) connectNext() error {
 
 	bw.conn = conn
 	bw.stream = newBlockWriteStream(conn, bw.Offset)
+	handshakeOK = true
 	return nil
 }
 

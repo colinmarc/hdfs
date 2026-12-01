@@ -169,6 +169,25 @@ func (bw *BlockWriter) Flush() error {
 	return nil
 }
 
+// Sync flushes any buffered data out to the datanode, marks it with the
+// SyncBlock flag, and blocks until the entire pipeline has acknowledged it.
+// This is the equivalent of hflush in the Java client: after Sync returns,
+// all data written to the block so far is visible to new readers. Unlike
+// Flush, it may block on the network, and can time out if a deadline is set.
+func (bw *BlockWriter) Sync() error {
+	if bw.failed {
+		return bw.failure
+	}
+
+	if bw.stream != nil {
+		if err := bw.stream.sync(bw.deadline); err != nil {
+			return bw.fail(err)
+		}
+	}
+
+	return nil
+}
+
 // Close implements io.Closer. It flushes any unwritten packets out to the
 // datanode, and sends a final packet indicating the end of the block. The
 // block must still be finalized with the namenode.

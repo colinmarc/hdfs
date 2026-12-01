@@ -236,6 +236,116 @@ func TestFileWriteSmallFlushes(t *testing.T) {
 	assert.Equal(t, expected, string(bytes))
 }
 
+func TestFileWriteSync(t *testing.T) {
+	client := getClient(t)
+
+	mkdirp(t, "/_test/create")
+	writer, err := client.Create("/_test/create/sync.txt")
+	require.NoError(t, err)
+
+	// The scenario from https://github.com/wgzhao/hdfs/issues/214: write some
+	// data, sync, and read it back from a separate reader before the file is
+	// closed.
+	expected := strings.Repeat("s", rand.Intn(1024)+1) + "\n"
+	n, err := writer.Write([]byte(expected))
+	require.NoError(t, err)
+	assert.Equal(t, len(expected), n)
+
+	err = writer.Sync()
+	require.NoError(t, err)
+
+	reader, err := client.Open("/_test/create/sync.txt")
+	require.NoError(t, err)
+
+	buf := make([]byte, len(expected))
+	read, err := io.ReadFull(reader, buf)
+	require.NoError(t, err)
+	assert.Equal(t, len(expected), read)
+	assert.Equal(t, expected, string(buf))
+	reader.Close()
+
+	// Now exercise repeated syncs, including data that spans a full packet
+	// (so Sync must sync packets that were already sent without the flag).
+	for i := 0; i < 5; i++ {
+		s := strings.Repeat("t", rand.Intn(70000)+1024) + "\n"
+		expected += s
+
+		n, err = writer.Write([]byte(s))
+		require.NoError(t, err, "write #%d of %d bytes", i, len(s))
+		assert.Equal(t, len(s), n)
+
+		err = writer.Sync()
+		require.NoError(t, err, "sync #%d", i)
+
+		// The synced length should be visible via the namenode (modulo the
+		// slight lag in block reports).
+		fi, err := client.Stat("/_test/create/sync.txt")
+		require.NoError(t, err, "stat #%d", i)
+		assert.EqualValues(t, len(expected), fi.Size(), "stat #%d", i)
+	}
+
+	assertClose(t, writer)
+
+	reader, err = client.Open("/_test/create/sync.txt")
+	require.NoError(t, err)
+
+	all, err := ioutil.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Equal(t, len(expected), len(all))
+	assert.Equal(t, expected, string(all))
+}
+
+func TestFileWriteHsync(t *testing.T) {
+	client := getClient(t)
+
+	mkdirp(t, "/_test/create")
+	writer, err := client.Create("/_test/create/hsync.txt")
+	require.NoError(t, err)
+
+	// Unlike Sync, Hsync persists the file length on the namenode, so Stat
+	// must reflect the new length immediately.
+	expected := strings.Repeat("h", rand.Intn(1024)+1) + "\n"
+	n, err := writer.Write([]byte(expected))
+	require.NoError(t, err)
+	assert.Equal(t, len(expected), n)
+
+	err = writer.Hsync()
+	require.NoError(t, err)
+
+	fi, err := client.Stat("/_test/create/hsync.txt")
+	require.NoError(t, err)
+	assert.False(t, fi.IsDir())
+	assert.EqualValues(t, len(expected), fi.Size())
+
+	// Repeated hsyncs, including data spanning a full packet.
+	for i := 0; i < 3; i++ {
+		s := strings.Repeat("i", rand.Intn(70000)+1024) + "\n"
+		expected += s
+
+		n, err = writer.Write([]byte(s))
+		require.NoError(t, err, "write #%d of %d bytes", i, len(s))
+		assert.Equal(t, len(s), n)
+
+		err = writer.Hsync()
+		require.NoError(t, err, "hsync #%d", i)
+
+		fi, err = client.Stat("/_test/create/hsync.txt")
+		require.NoError(t, err, "stat #%d", i)
+		assert.EqualValues(t, len(expected), fi.Size(), "stat #%d", i)
+	}
+
+	// The data must be visible to a new reader before the file is closed.
+	reader, err := client.Open("/_test/create/hsync.txt")
+	require.NoError(t, err)
+
+	all, err := ioutil.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Equal(t, expected, string(all))
+	reader.Close()
+
+	assertClose(t, writer)
+}
+
 func TestCreateEmptyFile(t *testing.T) {
 	client := getClient(t)
 

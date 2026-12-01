@@ -229,8 +229,12 @@ func (f *FileWriter) Write(b []byte) (int, error) {
 	return off, nil
 }
 
-// Flush flushes any buffered data out to the datanodes. Even immediately after
-// a call to Flush, it is still necessary to call Close once all data has been
+// Flush flushes any buffered data out to the datanodes. Note that this does
+// NOT make the data visible to other readers (it is not the equivalent of
+// hflush): the packets are sent without the SyncBlock flag and the pipeline's
+// acknowledgements are not waited for, so the namenode still reports the old
+// file length. For hflush semantics, use Sync. Even immediately after a call
+// to Flush, it is still necessary to call Close once all data has been
 // written.
 func (f *FileWriter) Flush() error {
 	if f.abandoned {
@@ -242,6 +246,34 @@ func (f *FileWriter) Flush() error {
 
 	if f.blockWriter != nil {
 		return f.recordFailure(f.blockWriter.Flush())
+	}
+
+	return nil
+}
+
+// Sync makes all data written to the file so far visible to new readers. It
+// is the equivalent of hflush in the HDFS Java client: buffered data is sent
+// to the datanodes with the SyncBlock flag set, and Sync blocks until the
+// entire write pipeline has acknowledged it. Unlike Flush, it may block on
+// the network, and can return a timeout error if a deadline has been set.
+//
+// Note that Sync does not call the namenode's fsync RPC (i.e. it is hflush,
+// not hsync): the data is acknowledged by all datanodes and readable by other
+// clients, but the namenode learns the new block length via datanode block
+// reports, which may lag a moment behind. For fsync semantics, use Hsync.
+//
+// Even immediately after a call to Sync, it is still necessary to call Close
+// once all data has been written.
+func (f *FileWriter) Sync() error {
+	if f.abandoned {
+		return &os.PathError{Op: "sync", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return f.failure
+	}
+
+	if f.blockWriter != nil {
+		return f.recordFailure(f.blockWriter.Sync())
 	}
 
 	return nil
@@ -298,6 +330,56 @@ func (f *FileWriter) Close() error {
 		return &os.PathError{"create", f.name, err}
 	} else if completeResp.GetResult() == false {
 		return &os.PathError{"create", f.name, ErrReplicating}
+	}
+
+	return nil
+}
+
+// Hsync makes all data written to the file so far visible to new readers and
+// persists the file's length on the namenode. It is the equivalent of hsync in
+// the HDFS Java client: like Sync, it sends buffered data to the datanodes
+// with the SyncBlock flag set and waits for the entire write pipeline to
+// acknowledge it; in addition, it calls the namenode's fsync RPC, so the new
+// file length is recorded durably (surviving a namenode restart) and visible
+// to Stat immediately.
+//
+// Like Sync, it may block on the network, and can return a timeout error if a
+// deadline has been set. Even immediately after a call to Hsync, it is still
+// necessary to call Close once all data has been written.
+func (f *FileWriter) Hsync() error {
+	if f.abandoned {
+		return &os.PathError{Op: "hsync", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return f.failure
+	}
+
+	if f.blockWriter != nil {
+		if err := f.recordFailure(f.blockWriter.Sync()); err != nil {
+			return err
+		}
+	}
+
+	// Persist the length of the under-construction block on the namenode.
+	// A value of -1 (the proto's default) means "unknown": there is no open
+	// block, so the namenode keeps the last known file length. This mirrors
+	// the Java client's behavior (HDFS-9478).
+	lastBlockLength := int64(-1)
+	if f.blockWriter != nil {
+		lastBlockLength = f.blockWriter.Offset
+	}
+
+	req := &hdfs.FsyncRequestProto{
+		Src:             proto.String(f.name),
+		Client:          proto.String(f.client.namenode.ClientName),
+		LastBlockLength: proto.Int64(lastBlockLength),
+		FileId:          f.fileId,
+	}
+	resp := &hdfs.FsyncResponseProto{}
+
+	err := f.client.namenode.Execute("fsync", req, resp)
+	if err != nil {
+		return &os.PathError{Op: "hsync", Path: f.name, Err: interpretException(err)}
 	}
 
 	return nil

@@ -115,9 +115,11 @@ func (fi *FileInfo) OwnerGroup() string {
 }
 
 // AccessTime returns the last time the file was accessed. It's not part of the
-// os.FileInfo interface.
+// os.FileInfo interface. Note that if access time tracking is disabled on the
+// namenode (dfs.namenode.accesstime.precision = 0), this will always be the
+// zero time.
 func (fi *FileInfo) AccessTime() time.Time {
-	return time.Unix(int64(fi.status.GetAccessTime())/1000, 0)
+	return time.Unix(0, int64(fi.status.GetAccessTime())*int64(time.Millisecond))
 }
 
 // Replication returns the configured block replication factor for a file.

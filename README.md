@@ -46,7 +46,7 @@ verbs:
     The flags available are a subset of the POSIX ones, but should behave similarly.
 
     Valid commands:
-      ls [-lahR] [FILE]...
+      ls [-lahRtuU] [FILE]...
       rm [-rf] FILE...
       mv [-nT] SOURCE... DEST
       mkdir [-p] FILE...
@@ -87,6 +87,29 @@ verbs:
       getfattr [-R] {-n NAME | -d} [-e ENC] PATH...
       setfattr {-n NAME [-v VALUE] | -x NAME} PATH...
       usage [COMMAND...]
+
+#### Note on `ls` sorting flags
+
+Like unix `ls`, entries are sorted by name by default. The sorting flags
+mirror the unix ones:
+
+* `-t`: sort by modification time, newest first
+* `-c`: sort by inode change time (ctime)
+* `-u`: sort by last access time
+* `-U`: do not sort; list entries in directory order
+
+However, the HDFS protocol only exposes the modification time and the access
+time of a file; there is no ctime. As a result:
+
+* `-c` falls back to sorting by modification time (behaves like `-t`).
+* `-u` sorts by access time, but if access time tracking is disabled on the
+  namenode (`dfs.namenode.accesstime.precision = 0`, the default), all access
+  times are zero and it falls back to sorting by modification time as well.
+  Note that enabling access time tracking adds a namenode write on every file
+  read, so it is often disabled in production.
+
+When multiple time flags are combined, `-U` wins (no sorting), followed by
+`-c`, `-u`, and `-t`. Ties are broken by name, ascending.
 
 Since it doesn't have to wait for the JVM to start up, it's also a lot faster
 than `hadoop fs`:

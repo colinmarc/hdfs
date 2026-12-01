@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -13,7 +14,24 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func ls(paths []string, long, all, humanReadable, recursive bool) {
+// lsTimeMode controls which timestamp is used for sorting and display, similar
+// to the unix ls flags:
+//
+//	lsTimeName:     no flag (sort by name, like unix ls)
+//	lsTimeModified: -t (sort by modification time; also the fallback for -c)
+//	lsTimeAccess:   -u (sort by access time)
+//	lsTimeChanged:  -c (sort by inode change time; HDFS doesn't expose ctime
+//	                 over the protocol, so this falls back to modification time)
+type lsTimeMode int
+
+const (
+	lsTimeName lsTimeMode = iota
+	lsTimeModified
+	lsTimeAccess
+	lsTimeChanged
+)
+
+func ls(paths []string, long, all, humanReadable, recursive bool, timeMode lsTimeMode, noSort bool) {
 	paths, client, err := getClientAndExpandedPaths(paths)
 	if err != nil {
 		fatal(err)
@@ -46,20 +64,20 @@ func ls(paths []string, long, all, humanReadable, recursive bool) {
 	// toplevel first, without a leading "/foo/bar:".
 	skipTopLevel := false
 	if len(files) == 0 && len(dirs) == 1 {
-		printDir(client, dirs[0], long, all, humanReadable)
+		printDir(client, dirs[0], long, all, humanReadable, timeMode, noSort)
 		skipTopLevel = true
 	}
 
 	if long {
 		tw := lsTabWriter()
-		for i, p := range files {
-			printLong(tw, p, fileInfos[i], humanReadable)
+		for _, entry := range sortEntries(timeMode, noSort, makeEntries(files, fileInfos)...) {
+			printLong(tw, entry.name, entry.info, humanReadable, timeMode)
 		}
 
 		tw.Flush()
 	} else {
-		for _, p := range files {
-			fmt.Println(p)
+		for _, entry := range sortEntries(timeMode, noSort, makeEntries(files, fileInfos)...) {
+			fmt.Println(entry.name)
 		}
 	}
 
@@ -94,15 +112,128 @@ func ls(paths []string, long, all, humanReadable, recursive bool) {
 		}
 
 		fmt.Printf("%s:\n", dir)
-		printDir(client, dir, long, all, humanReadable)
+		printDir(client, dir, long, all, humanReadable, timeMode, noSort)
 	}
 }
 
-func printDir(client *hdfs.Client, dir string, long, all, humanReadable bool) {
+type lsEntry struct {
+	name string
+	info os.FileInfo
+}
+
+func makeEntries(names []string, infos []os.FileInfo) []lsEntry {
+	entries := make([]lsEntry, 0, len(names))
+	for i, name := range names {
+		entries = append(entries, lsEntry{name: name, info: infos[i]})
+	}
+
+	return entries
+}
+
+// sortEntries orders entries newest-first for the given time mode, like unix
+// ls -t. Entries with identical timestamps are sorted by name ascending.
+// When noSort is set (ls -U), the directory order is preserved.
+func sortEntries(timeMode lsTimeMode, noSort bool, entries ...lsEntry) []lsEntry {
+	if noSort || len(entries) < 2 {
+		return entries
+	}
+
+	// HDFS doesn't expose the inode change time (ctime) over the protocol, so
+	// -c falls back to sorting by modification time. For access time (-u), the
+	// namenode may have access time tracking disabled, in which case all the
+	// timestamps will be zero; fall back to modification time as well.
+	accessTimeUnavailable := false
+	if timeMode == lsTimeAccess {
+		accessTimeUnavailable = true
+		for _, entry := range entries {
+			if at, ok := accessTime(entry); ok && !at.IsZero() {
+				accessTimeUnavailable = false
+				break
+			}
+		}
+	}
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		if timeMode == lsTimeName {
+			return entries[i].name < entries[j].name
+		}
+
+		// Newest first, like unix ls -t.
+		ti, tj := entryTime(entries[i], timeMode), entryTime(entries[j], timeMode)
+		if accessTimeUnavailable || timeMode == lsTimeChanged {
+			ti, tj = entries[i].info.ModTime(), entries[j].info.ModTime()
+		}
+
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+
+		return entries[i].name < entries[j].name
+	})
+
+	return entries
+}
+
+func accessTime(entry lsEntry) (time.Time, bool) {
+	if fi, ok := entry.info.(interface{ AccessTime() time.Time }); ok {
+		return fi.AccessTime(), true
+	}
+
+	return time.Time{}, false
+}
+
+func entryTime(entry lsEntry, timeMode lsTimeMode) time.Time {
+	if timeMode == lsTimeAccess {
+		if at, ok := accessTime(entry); ok {
+			return at
+		}
+	}
+
+	return entry.info.ModTime()
+}
+
+func printDir(client *hdfs.Client, dir string, long, all, humanReadable bool, timeMode lsTimeMode, noSort bool) {
 	dirReader, err := client.Open(dir)
 	if err != nil {
 		fatal(err)
 	}
+
+	var entries []lsEntry
+	for partial := []os.FileInfo(nil); ; {
+		partial, err = dirReader.Readdir(100)
+		for _, file := range partial {
+			if !all && strings.HasPrefix(file.Name(), ".") {
+				continue
+			}
+
+			entries = append(entries, lsEntry{name: file.Name(), info: file})
+		}
+
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			fatal(err)
+		}
+	}
+
+	if all {
+		dirInfo, err := client.Stat(dir)
+		if err != nil {
+			fatal(err)
+		}
+
+		parentPath := path.Join(dir, "..")
+		parentInfo, err := client.Stat(parentPath)
+		if err != nil {
+			fatal(err)
+		}
+
+		entries = append(entries,
+			lsEntry{name: ".", info: dirInfo},
+			lsEntry{name: "..", info: parentInfo})
+	}
+
+	entries = sortEntries(timeMode, noSort, entries...)
 
 	var tw *tabwriter.Writer
 	if long {
@@ -110,56 +241,16 @@ func printDir(client *hdfs.Client, dir string, long, all, humanReadable bool) {
 		defer tw.Flush()
 	}
 
-	if all {
+	for _, entry := range entries {
 		if long {
-			dirInfo, err := client.Stat(dir)
-			if err != nil {
-				fatal(err)
-			}
-
-			parentPath := path.Join(dir, "..")
-			parentInfo, err := client.Stat(parentPath)
-			if err != nil {
-				fatal(err)
-			}
-
-			printLong(tw, ".", dirInfo, humanReadable)
-			printLong(tw, "..", parentInfo, humanReadable)
+			printLong(tw, entry.name, entry.info, humanReadable, timeMode)
 		} else {
-			fmt.Println(".")
-			fmt.Println("..")
-		}
-	}
-
-	var partial []os.FileInfo
-	for ; err != io.EOF; partial, err = dirReader.Readdir(100) {
-		if err != nil {
-			fatal(err)
-		}
-
-		printFiles(tw, partial, long, all, humanReadable)
-	}
-
-	if long {
-		tw.Flush()
-	}
-}
-
-func printFiles(tw *tabwriter.Writer, files []os.FileInfo, long, all, humanReadable bool) {
-	for _, file := range files {
-		if !all && strings.HasPrefix(file.Name(), ".") {
-			continue
-		}
-
-		if long {
-			printLong(tw, file.Name(), file, humanReadable)
-		} else {
-			fmt.Println(file.Name())
+			fmt.Println(entry.name)
 		}
 	}
 }
 
-func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, humanReadable bool) {
+func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, humanReadable bool, timeMode lsTimeMode) {
 	fi := info.(*hdfs.FileInfo)
 	// mode owner group size date(\w tab) time/year name
 	mode := fi.Mode().String()
@@ -170,7 +261,7 @@ func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, humanReadabl
 		size = formatBytes(uint64(fi.Size()))
 	}
 
-	modtime := fi.ModTime()
+	modtime := entryTime(lsEntry{name: name, info: fi}, timeMode)
 	date := modtime.Format("Jan _2")
 	var timeOrYear string
 	if modtime.Year() == time.Now().Year() {

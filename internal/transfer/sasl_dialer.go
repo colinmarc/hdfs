@@ -31,6 +31,10 @@ type SaslDialer struct {
 	Token                     *hadoop.TokenProto
 	EnforceQop                string
 	SkipSaslOnPrivilegedPorts bool
+
+	// cnonce, if set, overrides the random client nonce in the SASL
+	// handshake. For testing only.
+	cnonce string
 }
 
 func (d *SaslDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -91,10 +95,11 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 	}
 
 	dgst := digestMD5Handshake{
-		authID:   ourToken.Identifier,
-		passwd:   base64.StdEncoding.EncodeToString(ourToken.Password),
-		hostname: auth.GetServerId(),
-		service:  auth.GetProtocol(),
+		AuthID:   ourToken.Identifier,
+		Passwd:   base64.StdEncoding.EncodeToString(ourToken.Password),
+		Hostname: auth.GetServerId(),
+		Service:  auth.GetProtocol(),
+		Cnonce:   d.cnonce,
 	}
 
 	// Begin the handshake with 0xDEADBEEF and an empty message.
@@ -118,7 +123,7 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 		return nil, err
 	}
 
-	challengeResponse, err := dgst.challengeStep1(msg.Payload)
+	challengeResponse, err := dgst.ChallengeStep1(msg.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +131,7 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 	// Use the server's QOP unless one was specified in the local configuration.
 	privacy := false
 	integrity := false
-	switch dgst.token.Qop[0] {
+	switch dgst.Qop() {
 	case sasl.QopPrivacy:
 		privacy = true
 		integrity = true
@@ -139,7 +144,7 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 		integrity = true
 	default:
 		if d.EnforceQop == "privacy" || d.EnforceQop == "integrity" {
-			return nil, fmt.Errorf("negotiating data protection: invalid qop: %s", dgst.token.Qop)
+			return nil, fmt.Errorf("negotiating data protection: invalid qop: %s", dgst.OfferedQops())
 		}
 	}
 
@@ -170,7 +175,7 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 		return nil, err
 	}
 
-	err = dgst.challengeStep2(resp.Payload)
+	err = dgst.ChallengeStep2(resp.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -181,15 +186,15 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 		return conn, nil
 	}
 
-	kic, kis := generateIntegrityKeys(dgst.a1())
+	kic, kis := generateIntegrityKeys(dgst.A1())
 
 	var wrapped digestMD5Conn
 	if privacy {
-		if dgst.cipher == "" {
-			return nil, fmt.Errorf("no available cipher among choices: %v", dgst.token.Cipher)
+		if dgst.Cipher() == "" {
+			return nil, fmt.Errorf("no available cipher among choices: %v", dgst.OfferedCiphers())
 		}
 
-		kcc, kcs := generatePrivacyKeys(dgst.a1(), dgst.cipher)
+		kcc, kcs := generatePrivacyKeys(dgst.A1(), dgst.Cipher())
 		wrapped = newDigestMD5PrivacyConn(conn, kic, kis, kcc, kcs)
 	} else {
 		wrapped = newDigestMD5IntegrityConn(conn, kic, kis)

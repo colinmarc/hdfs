@@ -410,6 +410,11 @@ func (f *FileReader) Close() error {
 func (c *Client) datanodeReplicaVisibleLength(block *hdfs.LocatedBlockProto) (int64, error) {
 	var lastErr error
 
+	// The datanode's IPC server only performs SASL authentication on secure
+	// clusters. Note that a block token is present even on unsecure ones (it
+	// is a dummy token), so the cluster's security state is what decides.
+	secure := c.options.KerberosClient != nil || c.options.Token != nil
+
 	for _, loc := range block.GetLocs() {
 		var address string
 		if c.options.UseDatanodeHostname {
@@ -418,14 +423,19 @@ func (c *Client) datanodeReplicaVisibleLength(block *hdfs.LocatedBlockProto) (in
 			address = fmt.Sprintf("%s:%d", loc.GetId().GetIpAddr(), loc.GetId().GetIpcPort())
 		}
 
-		conn, err := rpc.NewDatanodeConnection(rpc.DatanodeConnectionOptions{
+		options := rpc.DatanodeConnectionOptions{
 			Address:      address,
 			User:         c.namenode.User,
-			BlockToken:   block.GetBlockToken(),
 			DialFunc:     c.options.DatanodeDialFunc,
 			ReadTimeout:  c.options.NamenodeReadTimeout,
 			WriteTimeout: c.options.NamenodeWriteTimeout,
-		})
+		}
+
+		if secure {
+			options.BlockToken = block.GetBlockToken()
+		}
+
+		conn, err := rpc.NewDatanodeConnection(options)
 		if err != nil {
 			lastErr = err
 			continue

@@ -10,8 +10,10 @@ import (
 	"net/http/cookiejar"
 	"os"
 	"os/user"
+	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/colinmarc/hdfs/v2/hadoopconf"
 	hadoop "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_common"
@@ -71,6 +73,13 @@ type ClientOptions struct {
 	// NamenodeDialFunc is used to connect to the namenodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	NamenodeDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	// NamenodeReadTimeout is the maximum amount of time to wait for a response
+	// from the namenode. This includes the initial handshake and every RPC
+	// call. A zero value means no timeout.
+	NamenodeReadTimeout time.Duration
+	// NamenodeWriteTimeout is the maximum amount of time to wait for a request
+	// to be written to the namenode. A zero value means no timeout.
+	NamenodeWriteTimeout time.Duration
 	// DatanodeDialFunc is used to connect to the datanodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	DatanodeDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -95,12 +104,11 @@ type ClientOptions struct {
 	// has dfs.encrypt.data.transfer enabled, this setting is ignored and
 	// a level of "privacy" is used.
 	DataTransferProtection string
-	// skipSaslForPrivilegedDatanodePorts implements a strange edge case present
+	// SkipSaslForPrivilegedDatanodePorts implements a strange edge case present
 	// in the official java client. If data.transfer.protection is set but not
 	// dfs.encrypt.data.transfer, and the datanode is running on a privileged
-	// port, the client connects without doing a SASL handshake. This field is
-	// only set by ClientOptionsFromConf.
-	skipSaslForPrivilegedDatanodePorts bool
+	// port, the client connects without doing a SASL handshake.
+	SkipSaslForPrivilegedDatanodePorts bool
 }
 
 // ClientOptionsFromConf attempts to load any relevant configuration options
@@ -109,7 +117,9 @@ type ClientOptions struct {
 // on the resulting ClientOptions:
 //
 //   // Determined by fs.defaultFS (or the deprecated fs.default.name), or
-//   // fields beginning with dfs.namenode.rpc-address.
+//   // fields beginning with dfs.namenode.rpc-address. In a federated cluster,
+//   // fs.defaultFS selects one nameservice; to connect to another one, replace
+//   // Addresses with conf.NamenodesForNameservice(ns).
 //   Addresses []string
 //
 //   // Determined by dfs.client.use.datanode.hostname.
@@ -175,7 +185,7 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 		options.DataTransferProtection = "privacy"
 	} else {
 		// See the comment for this property above.
-		options.skipSaslForPrivilegedDatanodePorts = true
+		options.SkipSaslForPrivilegedDatanodePorts = true
 	}
 
 	return options
@@ -193,11 +203,19 @@ func NewClient(options ClientOptions) (*Client, error) {
 		return nil, errors.New("kerberos enabled, but kerberos namenode SPN is not provided")
 	}
 
+	// On Windows, os/user.Current().Username is "DOMAIN\user", but HDFS
+	// expects the bare account name. Kerberos supplies its own username.
+	if options.KerberosClient == nil {
+		options.User = normalizeUser(options.User)
+	}
+
 	namenode, err := rpc.NewNamenodeConnection(
 		rpc.NamenodeConnectionOptions{
 			Addresses:                    options.Addresses,
 			User:                         options.User,
 			DialFunc:                     options.NamenodeDialFunc,
+			ReadTimeout:                  options.NamenodeReadTimeout,
+			WriteTimeout:                 options.NamenodeWriteTimeout,
 			KerberosClient:               options.KerberosClient,
 			KerberosServicePrincipleName: options.KerberosServicePrincipleName,
 		},
@@ -217,6 +235,19 @@ func NewClient(options ClientOptions) (*Client, error) {
 	http := &http.Client{Jar: jar}
 
 	return &Client{namenode: namenode, options: options, http: http}, nil
+}
+
+// normalizeUser converts a local username into the form HDFS expects. On
+// Windows, os/user.Current().Username is "DOMAIN\user"; HDFS wants just the
+// account name.
+func normalizeUser(name string) string {
+	if runtime.GOOS == "windows" {
+		if i := strings.LastIndexByte(name, '\\'); i >= 0 {
+			return name[i+1:]
+		}
+	}
+
+	return name
 }
 
 // New returns Client connected to the namenode(s) specified by address, or an
@@ -361,7 +392,7 @@ func (c *Client) wrapDatanodeDial(dc dialContext, token *hadoop.TokenProto) (dia
 			Key:                       key,
 			Token:                     token,
 			EnforceQop:                c.options.DataTransferProtection,
-			SkipSaslOnPrivilegedPorts: c.options.skipSaslForPrivilegedDatanodePorts,
+			SkipSaslOnPrivilegedPorts: c.options.SkipSaslForPrivilegedDatanodePorts,
 		}).DialContext, nil
 	}
 

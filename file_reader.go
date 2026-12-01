@@ -207,6 +207,7 @@ func (f *FileReader) Seek(offset int64, whence int) (int64, error) {
 		}
 	}
 
+	f.offset = off
 	return f.offset, nil
 }
 
@@ -436,7 +437,7 @@ func (f *FileReader) Close() error {
 	f.closed = true
 
 	if f.blockReader != nil {
-		f.blockReader.Close()
+		return f.blockReader.Close()
 	}
 
 	return nil

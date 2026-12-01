@@ -18,7 +18,7 @@ flunk() {
 
 assert_success() {
   if [ "$status" -ne 0 ]; then
-    flunk "command failed with exit status $status"
+    flunk "command failed with exit status $status. output: $output"
   elif [ "$#" -gt 0 ]; then
     assert_output "$1"
   fi
@@ -46,6 +46,14 @@ assert_output() {
   else expected="$1"
   fi
   assert_equal "$expected" "$output"
+}
+
+assert_match() {
+  if [[ ! "$2" =~ $1 ]]; then
+    { echo "expected match: $1"
+      echo "actual:         $2"
+    } | flunk
+  fi
 }
 
 assert_line() {

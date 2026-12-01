@@ -66,6 +66,11 @@ func ParseChallenge(challenge []byte) (*Challenge, error) {
 	for _, m := range matched {
 		key := string(m[1])
 		val := string(m[3])
+		if val == "" {
+			// The value was not quoted.
+			val = string(m[4])
+		}
+
 		switch key {
 		case "realm":
 			ch.Realm = val

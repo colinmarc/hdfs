@@ -97,13 +97,13 @@ func TestSortEntriesTieBreaksByName(t *testing.T) {
 
 func TestSortEntriesNoSortKeepsOrder(t *testing.T) {
 	base := time.Now()
-	entries := makeTestEntries(
-		map[string]time.Time{
-			"oldest": base.Add(-2 * time.Hour),
-			"newest": base,
-			"middle": base.Add(-1 * time.Hour),
-		},
-		nil)
+	// Build the entries explicitly: map iteration order is randomized, and
+	// this test asserts on the input order being preserved.
+	entries := []lsEntry{
+		{"oldest", &fakeFileInfo{name: "oldest", modTime: base.Add(-2 * time.Hour)}},
+		{"newest", &fakeFileInfo{name: "newest", modTime: base}},
+		{"middle", &fakeFileInfo{name: "middle", modTime: base.Add(-1 * time.Hour)}},
+	}
 
 	assertNames(t, names(sortEntries(lsTimeModified, true, entries...)), "oldest", "newest", "middle")
 }

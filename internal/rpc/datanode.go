@@ -276,26 +276,39 @@ func datanodeTokenHandshake(conn net.Conn, clientID []byte, token *hadoop.TokenP
 		return nil, err
 	}
 
-	resp, err = readSaslResponseFrom(conn, hadoop.RpcSaslProto_CHALLENGE)
+	// The server either sends its rspauth digest as a CHALLENGE (to be
+	// verified), or completes the handshake directly with SUCCESS — the JDK
+	// DIGEST-MD5 implementation skips the challenge when no security layer
+	// was negotiated. The Java client tolerates both, so we do too.
+	resp, err = readSaslMessageFrom(conn)
 	if err != nil {
 		return nil, err
 	}
 
-	err = dgst.ChallengeStep2(resp.GetToken())
-	if err != nil {
-		return nil, fmt.Errorf("invalid server response: %s", err)
-	}
+	switch resp.GetState() {
+	case hadoop.RpcSaslProto_CHALLENGE:
+		err = dgst.ChallengeStep2(resp.GetToken())
+		if err != nil {
+			return nil, fmt.Errorf("invalid server response: %s", err)
+		}
 
-	err = writeSaslRequestTo(conn, clientID, &hadoop.RpcSaslProto{
-		State: hadoop.RpcSaslProto_RESPONSE.Enum(),
-	})
-	if err != nil {
-		return nil, err
-	}
+		err = writeSaslRequestTo(conn, clientID, &hadoop.RpcSaslProto{
+			State: hadoop.RpcSaslProto_RESPONSE.Enum(),
+		})
+		if err != nil {
+			return nil, err
+		}
 
-	_, err = readSaslResponseFrom(conn, hadoop.RpcSaslProto_SUCCESS)
-	if err != nil {
-		return nil, err
+		_, err = readSaslResponseFrom(conn, hadoop.RpcSaslProto_SUCCESS)
+		if err != nil {
+			return nil, err
+		}
+
+	case hadoop.RpcSaslProto_SUCCESS:
+		// Handshake complete.
+
+	default:
+		return nil, fmt.Errorf("unexpected SASL state: %s", resp.GetState().String())
 	}
 
 	if qop == sasl.QopAuthentication {
@@ -348,6 +361,17 @@ func writeSaslRequestTo(conn net.Conn, clientID []byte, req *hadoop.RpcSaslProto
 }
 
 func readSaslResponseFrom(conn net.Conn, expectedState hadoop.RpcSaslProto_SaslState) (*hadoop.RpcSaslProto, error) {
+	resp, err := readSaslMessageFrom(conn)
+	if err != nil {
+		return nil, err
+	} else if resp.GetState() != expectedState {
+		return nil, fmt.Errorf("unexpected SASL state: %s", resp.GetState().String())
+	}
+
+	return resp, nil
+}
+
+func readSaslMessageFrom(conn net.Conn) (*hadoop.RpcSaslProto, error) {
 	rrh := &hadoop.RpcResponseHeaderProto{}
 	resp := &hadoop.RpcSaslProto{}
 	err := readRPCPacket(conn, rrh, resp)
@@ -362,8 +386,6 @@ func readSaslResponseFrom(conn net.Conn, expectedState hadoop.RpcSaslProto_SaslS
 			code:      int(rrh.GetErrorDetail()),
 			exception: rrh.GetExceptionClassName(),
 		}
-	} else if resp.GetState() != expectedState {
-		return nil, fmt.Errorf("unexpected SASL state: %s", resp.GetState().String())
 	}
 
 	return resp, nil

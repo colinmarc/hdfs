@@ -26,3 +26,16 @@ func TestPicksDatanodesWithOldestFailures(t *testing.T) {
 
 	assert.EqualValues(t, df.next(), "foo:6000")
 }
+
+func TestClearFailureRemovesRecord(t *testing.T) {
+	const addr = "clear-test:6000"
+	t.Cleanup(func() { delete(datanodeFailures, addr) })
+
+	df := newDatanodeFailover([]string{addr})
+	df.currentDatanode = addr
+	df.recordFailure(assert.AnError)
+
+	df.clearFailure()
+	_, ok := datanodeFailures[addr]
+	assert.False(t, ok)
+}

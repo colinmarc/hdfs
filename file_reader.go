@@ -9,6 +9,7 @@ import (
 	"time"
 
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
+	"github.com/colinmarc/hdfs/v2/internal/rpc"
 	"github.com/colinmarc/hdfs/v2/internal/transfer"
 	"google.golang.org/protobuf/proto"
 )
@@ -25,6 +26,16 @@ type FileReader struct {
 	blockReader *transfer.BlockReader
 	deadline    time.Time
 	offset      int64
+
+	// underConstruction is set if the file is still being written by
+	// another client (or this one, before Close).
+	underConstruction bool
+	// ucLength is the visible length of the file while under construction:
+	// the sum of all complete blocks plus the visible length of the last
+	// block, as reported by the datanode. The namenode only knows the
+	// length of the last block once it is finalized (via Close) or fsynced
+	// (hsync), so this is what makes hflushed data readable.
+	ucLength int64
 
 	readdirLast string
 
@@ -152,7 +163,7 @@ func (f *FileReader) Seek(offset int64, whence int) (int64, error) {
 		return f.offset, fmt.Errorf("invalid whence: %d", whence)
 	}
 
-	if off < 0 || off > f.info.Size() {
+	if off < 0 || off > f.fileLength() {
 		return f.offset, fmt.Errorf("invalid resulting offset: %d", off)
 	}
 
@@ -187,19 +198,19 @@ func (f *FileReader) Read(b []byte) (int, error) {
 		}
 	}
 
-	if f.offset >= f.info.Size() {
-		return 0, io.EOF
-	}
-
-	if len(b) == 0 {
-		return 0, nil
-	}
-
 	if f.blocks == nil {
 		err := f.getBlocks()
 		if err != nil {
 			return 0, err
 		}
+	}
+
+	if f.offset >= f.fileLength() {
+		return 0, io.EOF
+	}
+
+	if len(b) == 0 {
+		return 0, nil
 	}
 
 	for {
@@ -391,6 +402,67 @@ func (f *FileReader) Close() error {
 	return nil
 }
 
+// datanodeReplicaVisibleLength asks a datanode hosting the given block (which
+// must be under construction) for its current visible length. It is the
+// equivalent of DFSClient.readBlockLength in the Java client, and is what
+// makes hflushed data readable before the file is closed: the namenode's view
+// of the last block's length only updates on hsync or close.
+func (c *Client) datanodeReplicaVisibleLength(block *hdfs.LocatedBlockProto) (int64, error) {
+	var lastErr error
+
+	// The datanode's IPC server only performs SASL authentication on secure
+	// clusters. Note that a block token is present even on unsecure ones (it
+	// is a dummy token), so the cluster's security state is what decides.
+	secure := c.options.KerberosClient != nil || c.options.Token != nil
+
+	for _, loc := range block.GetLocs() {
+		var address string
+		if c.options.UseDatanodeHostname {
+			address = fmt.Sprintf("%s:%d", loc.GetId().GetHostName(), loc.GetId().GetIpcPort())
+		} else {
+			address = fmt.Sprintf("%s:%d", loc.GetId().GetIpAddr(), loc.GetId().GetIpcPort())
+		}
+
+		options := rpc.DatanodeConnectionOptions{
+			Address:      address,
+			User:         c.namenode.User,
+			DialFunc:     c.options.DatanodeDialFunc,
+			ReadTimeout:  c.options.NamenodeReadTimeout,
+			WriteTimeout: c.options.NamenodeWriteTimeout,
+		}
+
+		if secure {
+			options.BlockToken = block.GetBlockToken()
+		}
+
+		conn, err := rpc.NewDatanodeConnection(options)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		req := &hdfs.GetReplicaVisibleLengthRequestProto{
+			Block: block.GetB(),
+		}
+		resp := &hdfs.GetReplicaVisibleLengthResponseProto{}
+
+		err = conn.Execute("getReplicaVisibleLength", req, resp)
+		conn.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		return int64(resp.GetLength()), nil
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("no datanode locations for block")
+	}
+
+	return 0, lastErr
+}
+
 func (f *FileReader) getBlocks() error {
 	req := &hdfs.GetBlockLocationsRequestProto{
 		Src:    proto.String(f.name),
@@ -405,7 +477,35 @@ func (f *FileReader) getBlocks() error {
 	}
 
 	f.blocks = resp.GetLocations().GetBlocks()
+	f.underConstruction = resp.GetLocations().GetUnderConstruction()
+
+	// For a file under construction, the namenode doesn't know the length of
+	// the last block (it only learns about it via hsync or when the file is
+	// closed), so query the datanode directly, like the Java client does.
+	if f.underConstruction && len(f.blocks) > 0 {
+		last := f.blocks[len(f.blocks)-1]
+		visible, err := f.client.datanodeReplicaVisibleLength(last)
+		if err != nil {
+			f.blocks = nil
+			f.underConstruction = false
+			return err
+		}
+
+		last.GetB().NumBytes = proto.Uint64(uint64(visible))
+		f.ucLength = int64(last.GetOffset()) + visible
+	}
+
 	return nil
+}
+
+// fileLength returns the readable length of the file. For a file under
+// construction, this includes the hflushed-but-not-finalized tail.
+func (f *FileReader) fileLength() int64 {
+	if f.ucLength > f.info.Size() {
+		return f.ucLength
+	}
+
+	return f.info.Size()
 }
 
 func (f *FileReader) getNewBlockReader() error {

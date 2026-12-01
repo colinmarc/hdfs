@@ -19,6 +19,18 @@ type transport interface {
 type basicTransport struct {
 	// clientID is the client ID of this writer.
 	clientID []byte
+	// protocol, if set, overrides the declaring class protocol name in the
+	// request header (the default is the namenode's ClientProtocol).
+	protocol string
+}
+
+func (t *basicTransport) requestHeader(method string) *hadoop.RequestHeaderProto {
+	rh := newRequestHeader(method)
+	if t.protocol != "" {
+		rh.DeclaringClassProtocolName = proto.String(t.protocol)
+	}
+
+	return rh
 }
 
 // writeRequest writes an RPC message.
@@ -35,7 +47,7 @@ type basicTransport struct {
 // +-----------------------------------------------------------+
 func (t *basicTransport) writeRequest(w io.Writer, method string, requestID int32, req proto.Message) error {
 	rrh := newRPCRequestHeader(requestID, t.clientID)
-	rh := newRequestHeader(method)
+	rh := t.requestHeader(method)
 
 	reqBytes, err := makeRPCPacket(rrh, rh, req)
 	if err != nil {

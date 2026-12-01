@@ -55,6 +55,10 @@ type blockWriteStream struct {
 	offset int64
 	closed bool
 
+	// lastSyncedOffset is the offset up to which data has been sent with the
+	// SyncBlock flag set, so the datanodes have made it visible to readers.
+	lastSyncedOffset int64
+
 	packets chan int
 	seqno   int
 
@@ -75,6 +79,7 @@ type outboundPacket struct {
 	seqno     int
 	offset    int64
 	last      bool
+	sync      bool
 	checksums []byte
 	data      []byte
 }
@@ -245,6 +250,107 @@ func (s *blockWriteStream) flush(force bool) error {
 	return nil
 }
 
+// sync flushes any buffered bytes out to the datanode as packets with the
+// SyncBlock flag set, which forces the datanodes to persist the data, make it
+// visible to readers, and report the new block length to the namenode. This
+// matches the behavior of hflush in the Java client, including the case where
+// the buffer is empty but data has been sent since the last sync (an empty
+// packet is sent to carry the flag, just like flushOrSync does).
+//
+// It then blocks until the entire pipeline has acknowledged, so that all data
+// written so far is guaranteed visible (and durable) when it returns.
+func (s *blockWriteStream) sync(deadline time.Time) error {
+	if s.closed {
+		// abort() or finish() already tore the stream down.
+		if err := s.getAckError(); err != nil {
+			return err
+		}
+
+		return io.ErrClosedPipe
+	}
+
+	s.writeLock.Lock()
+
+	var writeErr error
+	syncSeqno := 0
+
+	for s.buf.Len() > 0 {
+		packet := s.makePacket()
+		if s.buf.Len() == 0 {
+			// The last packet of this flush carries the sync flag.
+			packet.sync = true
+		}
+
+		s.packets <- packet.seqno
+		s.offset += int64(len(packet.data))
+		syncSeqno = packet.seqno
+		s.seqno++
+
+		if err := s.writePacket(packet); err != nil {
+			writeErr = err
+			break
+		}
+	}
+
+	// Nothing was buffered, but data has been written (and packetized) since
+	// the last sync, so those packets went out without the sync flag. Send an
+	// empty packet to carry the flag, like the Java client does.
+	if writeErr == nil && syncSeqno == 0 && s.offset > s.lastSyncedOffset {
+		packet := outboundPacket{
+			seqno:     s.seqno,
+			offset:    s.offset,
+			checksums: []byte{},
+			data:      []byte{},
+			sync:      true,
+		}
+
+		s.packets <- packet.seqno
+		syncSeqno = packet.seqno
+		s.seqno++
+
+		writeErr = s.writePacket(packet)
+	}
+
+	s.lastSyncedOffset = s.offset
+	s.writeLock.Unlock()
+
+	if writeErr != nil {
+		return writeErr
+	}
+
+	// Nothing new to sync; outstanding acks (if any) were already waited for
+	// by a previous sync.
+	if syncSeqno == 0 {
+		return nil
+	}
+
+	return s.waitAcked(syncSeqno, deadline)
+}
+
+// waitAcked blocks until the pipeline has acknowledged the given packet
+// seqno, the deadline passes, or an ack error occurs.
+func (s *blockWriteStream) waitAcked(seqno int, deadline time.Time) error {
+	for {
+		if err := s.getAckError(); err != nil {
+			return err
+		}
+
+		s.ackMu.Lock()
+		acked := s.lastAckedSeqno
+		s.ackMu.Unlock()
+
+		if acked >= seqno {
+			return nil
+		}
+
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out waiting for ack of packet %d (last acked: %d)", seqno, acked)
+		}
+
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func (s *blockWriteStream) makePacket() outboundPacket {
 	packetLength := outboundPacketSize
 	if s.buf.Len() < outboundPacketSize {
@@ -388,6 +494,7 @@ func (s *blockWriteStream) writePacket(p outboundPacket) error {
 		OffsetInBlock:     proto.Int64(p.offset),
 		Seqno:             proto.Int64(int64(p.seqno)),
 		LastPacketInBlock: proto.Bool(p.last),
+		SyncBlock:         proto.Bool(p.sync),
 		DataLen:           proto.Int32(int32(len(p.data))),
 	}
 

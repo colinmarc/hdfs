@@ -22,7 +22,7 @@ var (
 The flags available are a subset of the POSIX ones, but should behave similarly.
 
 Valid commands:
-  ls [-lahR] [FILE]...
+  ls [-lahRtuU] [FILE]...
   rm [-rf] FILE...
   mv [-nT] SOURCE... DEST
   mkdir [-p] FILE...
@@ -70,6 +70,10 @@ Valid commands:
 	lsa    = lsOpts.Bool('a')
 	lsh    = lsOpts.Bool('h')
 	lsR    = lsOpts.Bool('R')
+	lst    = lsOpts.Bool('t')
+	lsu    = lsOpts.Bool('u')
+	lsc    = lsOpts.Bool('c')
+	lsU    = lsOpts.Bool('U')
 
 	rmOpts = getopt.New()
 	rmr    = rmOpts.Bool('r')
@@ -187,7 +191,15 @@ func main() {
 		os.Exit(0)
 	case "ls":
 		lsOpts.Parse(argv)
-		ls(lsOpts.Args(), *lsl, *lsa, *lsh, *lsR)
+
+		timeMode := lsTimeModified
+		if *lsc {
+			timeMode = lsTimeChanged
+		} else if *lsu {
+			timeMode = lsTimeAccess
+		}
+
+		ls(lsOpts.Args(), *lsl, *lsa, *lsh, *lsR, timeMode, *lsU)
 	case "rm":
 		rmOpts.Parse(argv)
 		rm(rmOpts.Args(), *rmr, *rmf)

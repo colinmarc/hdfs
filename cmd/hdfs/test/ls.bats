@@ -22,6 +22,43 @@ c
 OUT
 }
 
+@test "ls -t sorts by mtime, newest first" {
+  run $HDFS ls -t /_test_cmd/ls/dir1
+  assert_success
+  assert_output <<OUT
+c
+b
+a
+OUT
+}
+
+@test "ls -U keeps directory order" {
+  run $HDFS ls -U /_test_cmd/ls/dir1
+  assert_success
+  assert_output <<OUT
+a
+b
+c
+OUT
+}
+
+@test "ls -c falls back to mtime sorting" {
+  run $HDFS ls -c /_test_cmd/ls/dir1
+  assert_success
+  assert_output <<OUT
+c
+b
+a
+OUT
+}
+
+@test "ls -l -t sorts long output by mtime" {
+  run $HDFS ls -l -t /_test_cmd/ls/dir1
+  assert_success
+  # the last column of each line is the filename; newest (c) first
+  assert_equal "c b a" "$(echo "$output" | awk '{print $NF}' | xargs)"
+}
+
 @test "ls recursive on nested dir" {
   run $HDFS ls -R /_test_cmd/ls
   assert_success

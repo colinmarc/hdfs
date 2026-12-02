@@ -160,6 +160,7 @@ func (c *Client) Append(name string) (*FileWriter, error) {
 		UseDatanodeHostname: f.client.options.UseDatanodeHostname,
 		DialFunc:            dialFunc,
 	}
+	f.applyRecoveryOptions(f.blockWriter)
 
 	err = f.blockWriter.SetDeadline(f.deadline)
 	if err != nil {
@@ -482,8 +483,40 @@ func (f *FileWriter) startNewBlock() error {
 		UseDatanodeHostname: f.client.options.UseDatanodeHostname,
 		DialFunc:            dialFunc,
 	}
+	f.applyRecoveryOptions(f.blockWriter)
 
 	return f.blockWriter.SetDeadline(f.deadline)
+}
+
+// applyRecoveryOptions turns on pipeline recovery for the block writer when
+// the client is configured for it.
+func (f *FileWriter) applyRecoveryOptions(bw *transfer.BlockWriter) {
+	if !f.client.options.DatanodeRecovery {
+		return
+	}
+
+	bw.Recover = true
+	bw.RecoveryStampFunc = f.recoveryStampFunc()
+}
+
+// recoveryStampFunc returns the callback BlockWriter uses before a recovery
+// handshake: it asks the namenode for a fresh generation stamp (and access
+// token) via updateBlockForPipeline, the same RPC the Java client uses to
+// roll the generation stamp forward during pipeline recovery.
+func (f *FileWriter) recoveryStampFunc() func(*hdfs.ExtendedBlockProto) (*hdfs.LocatedBlockProto, error) {
+	return func(block *hdfs.ExtendedBlockProto) (*hdfs.LocatedBlockProto, error) {
+		req := &hdfs.UpdateBlockForPipelineRequestProto{
+			Block:      block,
+			ClientName: proto.String(f.client.namenode.ClientName),
+		}
+		resp := &hdfs.UpdateBlockForPipelineResponseProto{}
+
+		if err := f.client.namenode.Execute("updateBlockForPipeline", req, resp); err != nil {
+			return nil, err
+		}
+
+		return resp.GetBlock(), nil
+	}
 }
 
 func (f *FileWriter) finalizeBlock() error {

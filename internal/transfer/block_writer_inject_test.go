@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,15 @@ import (
 type injectingDatanode struct {
 	listener net.Listener
 	accepted atomic.Int32
+
+	// Handlers are dispatched to connections in FIFO order: the first
+	// accepted connection runs the first handler passed to serve, and so on.
+	// A single pump goroutine keeps this ordering deterministic; spawning one
+	// goroutine per serve call would let two parked Accepts race over which
+	// handler handles the next connection.
+	mu       sync.Mutex
+	handlers []func(net.Conn)
+	pumping  bool
 }
 
 func newInjectingDatanode(t *testing.T) *injectingDatanode {
@@ -40,18 +50,50 @@ func (d *injectingDatanode) addr() (string, uint32) {
 
 func (d *injectingDatanode) close() { _ = d.listener.Close() }
 
-// serve accepts a single connection and runs handle for it.
+// serve queues handle for the next accepted connection, in order of the serve
+// calls. Connections beyond the queued handlers are counted and closed.
 func (d *injectingDatanode) serve(t *testing.T, handle func(net.Conn)) {
 	t.Helper()
 
+	d.mu.Lock()
+	d.handlers = append(d.handlers, handle)
+	start := !d.pumping
+	d.pumping = true
+	d.mu.Unlock()
+
+	if !start {
+		return
+	}
+
 	go func() {
-		conn, err := d.listener.Accept()
-		if err != nil {
-			return
+		for {
+			conn, err := d.listener.Accept()
+			if err != nil {
+				return
+			}
+
+			d.accepted.Add(1)
+
+			d.mu.Lock()
+			empty := len(d.handlers) == 0
+			var handle func(net.Conn)
+			if !empty {
+				handle = d.handlers[0]
+				d.handlers = d.handlers[1:]
+			}
+			d.mu.Unlock()
+
+			if empty {
+				// No handler expected this connection; just drop it.
+				_ = conn.Close()
+				continue
+			}
+
+			func() {
+				defer conn.Close()
+				handle(conn)
+			}()
 		}
-		d.accepted.Add(1)
-		defer conn.Close()
-		handle(conn)
 	}()
 }
 

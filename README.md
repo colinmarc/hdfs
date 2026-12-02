@@ -189,6 +189,10 @@ variable:
 
     $ export HADOOP_USER_NAME=username
 
+This applies both to the commandline client and to the library's `hdfs.New`,
+mirroring the behavior of the official Java client under simple
+authentication.
+
 Supported platforms
 -------------------
 

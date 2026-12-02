@@ -67,6 +67,14 @@ type blockWriteStream struct {
 	acksDone       chan struct{}
 	lastAckedSeqno int
 
+	// unacked holds packets that have been written but not yet acknowledged
+	// by the whole pipeline, in seqno order. ackedOffset is the block offset
+	// up to which data has been acknowledged. Both are guarded by ackMu, and
+	// are what a successor stream needs in order to replay them after a
+	// pipeline recovery.
+	unacked     []outboundPacket
+	ackedOffset int64
+
 	heartbeats chan struct{}
 	writeLock  sync.Mutex
 
@@ -119,20 +127,6 @@ func newBlockWriteStream(conn io.ReadWriter, offset int64) *blockWriteStream {
 	return s
 }
 
-// func newBlockWriteStreamForRecovery(conn io.ReadWriter, oldWriteStream *blockWriteStream) {
-// 	s := &blockWriteStream{
-// 		conn: conn,
-// 		buf: oldWriteStream.buf,
-// 		packets: oldWriteStream.packets,
-// 		offset: oldWriteStream.offset,
-// 		seqno: oldWriteStream.seqno,
-// 		packets
-// 	}
-
-// 	go s.ackPackets()
-// 	return s
-// }
-
 func (s *blockWriteStream) Write(b []byte) (int, error) {
 	if s.closed {
 		return 0, io.ErrClosedPipe
@@ -145,6 +139,63 @@ func (s *blockWriteStream) Write(b []byte) (int, error) {
 	n, _ := s.buf.Write(b)
 	err := s.flush(false)
 	return n, err
+}
+
+// replay seeds the stream with state carried over from a failed predecessor:
+// the packets that were written but never acknowledged (which are sent again,
+// preserving their seqnos and sync flags), and the bytes that never made it
+// into a packet at all. ackedOffset is the offset acknowledged by the old
+// pipeline; it becomes the new stream's baseline for both the offset and the
+// sync bookkeeping.
+func (s *blockWriteStream) replay(unacked []outboundPacket, buf []byte, ackedOffset int64) error {
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+
+	s.offset = ackedOffset
+	s.lastSyncedOffset = ackedOffset
+
+	// Queue every replayed packet up front, before sending any of them: if a
+	// send fails midway, the packets that were never written stay in the
+	// unacked queue for a later recovery attempt.
+	s.ackMu.Lock()
+	s.unacked = append(s.unacked, unacked...)
+	s.ackMu.Unlock()
+
+	for _, p := range unacked {
+		s.packets <- p.seqno
+		s.seqno = p.seqno + 1
+		s.offset = p.offset + int64(len(p.data))
+		if err := s.writePacket(p); err != nil {
+			return err
+		}
+	}
+
+	if len(buf) > 0 {
+		s.buf.Write(buf)
+	}
+
+	return nil
+}
+
+// recoverySnapshot tears the stream down and returns everything a successor
+// stream must re-send after a pipeline failure: the buffered-but-unpacketized
+// bytes, the packets that were written but never acknowledged, and the block
+// offset acknowledged so far (which becomes MinBytesRcvd in the recovery
+// handshake).
+func (s *blockWriteStream) recoverySnapshot() (buf []byte, unacked []outboundPacket, ackedOffset int64) {
+	_ = s.shutdown(true)
+
+	s.ackMu.Lock()
+	unacked = s.unacked
+	ackedOffset = s.ackedOffset
+	s.ackMu.Unlock()
+
+	// The stream is dead at this point, so the buffer is no longer being
+	// written to concurrently; copy it out to detach from its storage.
+	buf = append([]byte(nil), s.buf.Bytes()...)
+	s.buf.Reset()
+
+	return buf, unacked, ackedOffset
 }
 
 // finish flushes the rest of the buffered bytes, and then sends a final empty
@@ -237,6 +288,14 @@ func (s *blockWriteStream) flush(force bool) error {
 
 	for s.buf.Len() > 0 && (force || s.buf.Len() >= outboundPacketSize) {
 		packet := s.makePacket()
+
+		// Queue the packet for the ack reader before sending it: if the send
+		// fails, it stays in the queue (nothing was acknowledged), so a later
+		// recovery attempt replays it.
+		s.ackMu.Lock()
+		s.unacked = append(s.unacked, packet)
+		s.ackMu.Unlock()
+
 		s.packets <- packet.seqno
 		s.offset += int64(len(packet.data))
 		s.seqno++
@@ -281,6 +340,10 @@ func (s *blockWriteStream) sync(deadline time.Time) error {
 			packet.sync = true
 		}
 
+		s.ackMu.Lock()
+		s.unacked = append(s.unacked, packet)
+		s.ackMu.Unlock()
+
 		s.packets <- packet.seqno
 		s.offset += int64(len(packet.data))
 		syncSeqno = packet.seqno
@@ -303,6 +366,10 @@ func (s *blockWriteStream) sync(deadline time.Time) error {
 			data:      []byte{},
 			sync:      true,
 		}
+
+		s.ackMu.Lock()
+		s.unacked = append(s.unacked, packet)
+		s.ackMu.Unlock()
 
 		s.packets <- packet.seqno
 		syncSeqno = packet.seqno
@@ -434,10 +501,17 @@ Acks:
 			break Acks
 		}
 
-		// Record the highest seqno acknowledged by the entire pipeline. A later
-		// recovery attempt needs to know where to replay packets from.
+		// Record the highest seqno acknowledged by the entire pipeline, and
+		// retire the packet from the unacked queue so a recovery attempt
+		// doesn't replay it. ackedOffset tells the recovery handshake what
+		// data is durable (MinBytesRcvd).
 		s.ackMu.Lock()
 		s.lastAckedSeqno = p
+		if len(s.unacked) > 0 && s.unacked[0].seqno == p {
+			acked := s.unacked[0]
+			s.unacked = s.unacked[1:]
+			s.ackedOffset = acked.offset + int64(len(acked.data))
+		}
 		s.ackMu.Unlock()
 	}
 

@@ -79,6 +79,14 @@ type ClientOptions struct {
 	// datanodes via hostname (which is useful in multi-homed setups) or IP
 	// address, which may be required if DNS isn't available.
 	UseDatanodeHostname bool
+	// DatanodeRecovery enables best-effort write pipeline recovery: if a
+	// datanode fails while a file is being written, the client drops it from
+	// the write pipeline, reconnects to the remaining datanodes with the
+	// recovery stage, replays any unacknowledged packets, and continues.
+	// This mirrors (a subset of) what the official java client does. It is
+	// off by default, in which case a failed write pipeline makes the
+	// FileWriter permanently unusable.
+	DatanodeRecovery bool
 	// NamenodeDialFunc is used to connect to the namenodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	NamenodeDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -297,7 +305,10 @@ func normalizeUser(name string) string {
 // error if it can't connect. Multiple namenodes can be specified by separating
 // them with commas, for example "nn1:9000,nn2:9000".
 //
-// The user will be the current system user. Any other relevant options
+// The user will be the current system user, or the value of the
+// HADOOP_USER_NAME environment variable if set (like the official Java
+// client, this takes effect under simple authentication). Any other relevant
+// options
 // (including the address(es) of the namenode(s), if an empty string is passed)
 // will be loaded from the Hadoop configuration present at HADOOP_CONF_DIR or
 // HADOOP_HOME, as specified by hadoopconf.LoadFromEnvironment and

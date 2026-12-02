@@ -135,6 +135,13 @@ sudo tee $HADOOP_ROOT/etc/hadoop/core-site.xml <<EOF
     <name>hadoop.security.key.provider.path</name>
     <value>$CONF_KMS_PROVIDER</value>
   </property>
+  <!-- GitHub runners ship an OpenSSL build incompatible with Hadoop's JNI
+       codec (EVP_CIPHER_CTX_block_size). Force the pure-Java codec so the
+       Java-client TDE assertions don't get stack traces on stdout. -->
+  <property>
+    <name>hadoop.security.crypto.codec.classes.aes.ctr.nopadding</name>
+    <value>org.apache.hadoop.crypto.JceAesCtrCryptoCodec</value>
+  </property>
 </configuration>
 EOF
 

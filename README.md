@@ -33,6 +33,31 @@ fmt.Println(string(buf))
 
 For complete documentation, check out the [Godoc][1].
 
+Writing and syncing data
+------------------------
+
+`FileWriter` is buffered; call `Close` once, after all data has been written.
+Two methods provide the Java client's `hflush` and `hsync` semantics:
+
+* `FileWriter.Sync()` is `hflush`: it sends any buffered data to the datanodes
+  with the sync flag set and waits for the whole pipeline to acknowledge it,
+  so the data becomes visible to new readers. The file length recorded on the
+  namenode (what `Stat` returns) does not change.
+* `FileWriter.Hsync()` is `hsync`: like `Sync`, and in addition calls the
+  namenode's `fsync` RPC, so the current file length is persisted on the
+  namenode and immediately visible to `Stat`.
+
+Both may block on the network, and can return a timeout error if a deadline
+has been set. Neither replaces `Close`, which must still be called once all
+data has been written. `FileWriter.Flush()` only drains buffered data to the
+datanodes; unlike `Sync`, it does not make that data visible to readers.
+
+```go
+w, _ := client.Create("/tmp/job-output")
+w.Write([]byte("checkpoint 1\n"))
+w.Sync() // new readers can see the checkpoint, even before Close
+```
+
 The `hdfs` Binary
 -----------------
 
@@ -46,7 +71,7 @@ verbs:
     The flags available are a subset of the POSIX ones, but should behave similarly.
 
     Valid commands:
-      ls [-lahR] [FILE]...
+      ls [-lahRtuU] [FILE]...
       rm [-rf] FILE...
       mv [-nT] SOURCE... DEST
       mkdir [-p] FILE...
@@ -87,6 +112,29 @@ verbs:
       getfattr [-R] {-n NAME | -d} [-e ENC] PATH...
       setfattr {-n NAME [-v VALUE] | -x NAME} PATH...
       usage [COMMAND...]
+
+#### Note on `ls` sorting flags
+
+Like unix `ls`, entries are sorted by name by default. The sorting flags
+mirror the unix ones:
+
+* `-t`: sort by modification time, newest first
+* `-c`: sort by inode change time (ctime)
+* `-u`: sort by last access time
+* `-U`: do not sort; list entries in directory order
+
+However, the HDFS protocol only exposes the modification time and the access
+time of a file; there is no ctime. As a result:
+
+* `-c` falls back to sorting by modification time (behaves like `-t`).
+* `-u` sorts by access time, but if access time tracking is disabled on the
+  namenode (`dfs.namenode.accesstime.precision = 0`, the default), all access
+  times are zero and it falls back to sorting by modification time as well.
+  Note that enabling access time tracking adds a namenode write on every file
+  read, so it is often disabled in production.
+
+When multiple time flags are combined, `-U` wins (no sorting), followed by
+`-c`, `-u`, and `-t`. Ties are broken by name, ascending.
 
 Since it doesn't have to wait for the JVM to start up, it's also a lot faster
 than `hadoop fs`:
@@ -140,6 +188,10 @@ currently-logged-in user. You can override this with another environment
 variable:
 
     $ export HADOOP_USER_NAME=username
+
+This applies both to the commandline client and to the library's `hdfs.New`,
+mirroring the behavior of the official Java client under simple
+authentication.
 
 Supported platforms
 -------------------
@@ -204,6 +256,40 @@ Kerberos installation uses different locations, for example:
 
 macOS may keep Kerberos credentials in an in-memory `API:` cache by default;
 point `KRB5CCNAME` at a `FILE:` ccache in that case.
+
+Using the commandline client with a delegation token
+----------------------------------------------------
+
+On kerberized clusters where repeated `kinit` round-trips are impractical
+(for example, inside long-running jobs or CI), you can authenticate with an
+HDFS delegation token instead. Obtain one from the cluster (for example with
+`hdfs fetchdt`), then point `HADOOP_TOKEN_FILE_LOCATION` at the token file:
+
+    $ hdfs fetchdt /tmp/dt.token
+    $ export HADOOP_TOKEN_FILE_LOCATION=/tmp/dt.token
+    $ hdfs ls /
+
+The token is used for both namenode authentication (SASL DIGEST-MD5) and
+datanode block access. The client renews the token automatically in the
+background (at half its remaining lifetime), so a token fetched once stays
+valid across the lifetime of a long-running process, up to the cluster's
+`dfs.namenode.delegation.token.max-lifetime`.
+
+Tokens are also available to library users: pass `ClientOptions.Token`
+directly, or create/renew/cancel tokens programmatically with
+`Client.GetDelegationToken`, `Client.RenewDelegationToken` and
+`Client.CancelDelegationToken`. To reuse a token file, load it with
+`LoadDelegationTokenFile`:
+
+    token, err := hdfs.LoadDelegationTokenFile("/tmp/dt.token")
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    client, err := hdfs.NewClient(hdfs.ClientOptions{
+        Addresses: []string{"namenode:9000"},
+        Token:     token,
+    })
 
 Development and testing
 -----------------------

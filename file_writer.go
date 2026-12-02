@@ -20,6 +20,20 @@ func IsErrReplicating(err error) bool {
 	return ok && pe.Err == ErrReplicating
 }
 
+// ErrWritePipelineFailed indicates that the datanode write pipeline failed and
+// the file's last block is only partially replicated. A FileWriter that returns
+// this error is permanently unusable: call Abandon (or remove the file) rather
+// than Close, which would otherwise mark a truncated file as complete.
+//
+// Use IsErrWritePipelineFailed to test for it, since the error may be wrapped.
+var ErrWritePipelineFailed = transfer.ErrWritePipelineFailed
+
+// IsErrWritePipelineFailed reports whether err, or any error it wraps, is a
+// write pipeline failure.
+func IsErrWritePipelineFailed(err error) bool {
+	return errors.Is(err, transfer.ErrWritePipelineFailed)
+}
+
 // A FileWriter represents a writer for an open file in HDFS. It implements
 // Writer and Closer, and can only be used for writes. For reads, see
 // FileReader and Client.Open.
@@ -36,6 +50,13 @@ type FileWriter struct {
 
 	// Key and IV for transparent encryption support.
 	enc *transparentEncryptionInfo
+
+	// failure is set once a write pipeline fails. While non-nil, Write, Flush
+	// and Close fail fast, and Close never asks the namenode to complete the
+	// file (which would leave a truncated file that looks healthy).
+	failure error
+	// abandoned is set after Abandon succeeds; the writer is then unusable.
+	abandoned bool
 }
 
 // Create opens a new file in HDFS with the default replication, block size,
@@ -165,6 +186,7 @@ func (c *Client) Append(name string) (*FileWriter, error) {
 		UseDatanodeHostname: f.client.options.UseDatanodeHostname,
 		DialFunc:            dialFunc,
 	}
+	f.applyRecoveryOptions(f.blockWriter)
 
 	err = f.blockWriter.SetDeadline(f.deadline)
 	if err != nil {
@@ -205,10 +227,16 @@ func (f *FileWriter) SetDeadline(t time.Time) error {
 // of this, it is important that Close is called after all data has been
 // written.
 func (f *FileWriter) Write(b []byte) (int, error) {
+	if f.abandoned {
+		return 0, &os.PathError{Op: "write", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return 0, f.failure
+	}
+
 	if f.blockWriter == nil {
-		err := f.startNewBlock()
-		if err != nil {
-			return 0, err
+		if err := f.startNewBlock(); err != nil {
+			return 0, f.recordFailure(err)
 		}
 	}
 
@@ -240,19 +268,60 @@ func (f *FileWriter) Write(b []byte) (int, error) {
 		}
 
 		if err != nil {
-			return off, err
+			return off, f.recordFailure(err)
 		}
 	}
 
 	return off, nil
 }
 
-// Flush flushes any buffered data out to the datanodes. Even immediately after
-// a call to Flush, it is still necessary to call Close once all data has been
+// Flush flushes any buffered data out to the datanodes. Note that this does
+// NOT make the data visible to other readers (it is not the equivalent of
+// hflush): the packets are sent without the SyncBlock flag and the pipeline's
+// acknowledgements are not waited for, so the namenode still reports the old
+// file length. For hflush semantics, use Sync. Even immediately after a call
+// to Flush, it is still necessary to call Close once all data has been
 // written.
 func (f *FileWriter) Flush() error {
+	if f.abandoned {
+		return &os.PathError{Op: "flush", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return f.failure
+	}
+
 	if f.blockWriter != nil {
-		return f.blockWriter.Flush()
+		return f.recordFailure(f.blockWriter.Flush())
+	}
+
+	return nil
+}
+
+// Sync makes all data written to the file so far visible to new readers. It
+// is the equivalent of hflush in the HDFS Java client: buffered data is sent
+// to the datanodes with the SyncBlock flag set, and Sync blocks until the
+// entire write pipeline has acknowledged it. Unlike Flush, it may block on
+// the network, and can return a timeout error if a deadline has been set.
+//
+// Note that Sync does not call the namenode's fsync RPC (i.e. it is hflush,
+// not hsync): the data is acknowledged by all datanodes and visible to new
+// readers (this library's FileReader queries the datanode for the visible
+// length of the last block, like the Java client does), but the namenode's
+// view of the file length — as returned by Stat, for example — only updates
+// on Hsync or Close. For fsync semantics, use Hsync.
+//
+// Even immediately after a call to Sync, it is still necessary to call Close
+// once all data has been written.
+func (f *FileWriter) Sync() error {
+	if f.abandoned {
+		return &os.PathError{Op: "sync", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return f.failure
+	}
+
+	if f.blockWriter != nil {
+		return f.recordFailure(f.blockWriter.Sync())
 	}
 
 	return nil
@@ -269,7 +338,22 @@ func (f *FileWriter) Flush() error {
 // on its own) or to call Close multiple times until it completes without an
 // error. The Java client, for context, always chooses to retry, with
 // exponential backoff.
+//
+// If the write pipeline failed, Close returns an error wrapping
+// ErrWritePipelineFailed and deliberately does NOT complete the file: the last
+// block is only partially replicated. Call Abandon to drop the incomplete
+// block, then remove the file or retry with a fresh writer.
 func (f *FileWriter) Close() error {
+	if f.abandoned {
+		return &os.PathError{Op: "close", Path: f.name, Err: os.ErrClosed}
+	}
+	// A failed pipeline must never be "completed". The last block is only
+	// partially replicated, so asking the namenode to complete the file would
+	// produce a truncated file that looks healthy.
+	if f.failure != nil {
+		return f.failure
+	}
+
 	var lastBlock *hdfs.ExtendedBlockProto
 	if f.blockWriter != nil {
 		lastBlock = f.blockWriter.Block.GetB()
@@ -277,7 +361,7 @@ func (f *FileWriter) Close() error {
 		// Close the blockWriter, flushing any buffered packets.
 		err := f.finalizeBlock()
 		if err != nil {
-			return err
+			return f.recordFailure(err)
 		}
 	}
 
@@ -296,6 +380,111 @@ func (f *FileWriter) Close() error {
 		return &os.PathError{"create", f.name, ErrReplicating}
 	}
 
+	return nil
+}
+
+// Hsync makes all data written to the file so far visible to new readers and
+// persists the file's length on the namenode. It is the equivalent of hsync in
+// the HDFS Java client: like Sync, it sends buffered data to the datanodes
+// with the SyncBlock flag set and waits for the entire write pipeline to
+// acknowledge it; in addition, it calls the namenode's fsync RPC, so the new
+// file length is recorded durably (surviving a namenode restart) and visible
+// to Stat immediately.
+//
+// Like Sync, it may block on the network, and can return a timeout error if a
+// deadline has been set. Even immediately after a call to Hsync, it is still
+// necessary to call Close once all data has been written.
+func (f *FileWriter) Hsync() error {
+	if f.abandoned {
+		return &os.PathError{Op: "hsync", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.failure != nil {
+		return f.failure
+	}
+
+	if f.blockWriter != nil {
+		if err := f.recordFailure(f.blockWriter.Sync()); err != nil {
+			return err
+		}
+	}
+
+	// Persist the length of the under-construction block on the namenode.
+	// A value of -1 (the proto's default) means "unknown": there is no open
+	// block, so the namenode keeps the last known file length. This mirrors
+	// the Java client's behavior (HDFS-9478).
+	lastBlockLength := int64(-1)
+	if f.blockWriter != nil {
+		lastBlockLength = f.blockWriter.Offset
+	}
+
+	req := &hdfs.FsyncRequestProto{
+		Src:             proto.String(f.name),
+		Client:          proto.String(f.client.namenode.ClientName),
+		LastBlockLength: proto.Int64(lastBlockLength),
+		FileId:          f.fileId,
+	}
+	resp := &hdfs.FsyncResponseProto{}
+
+	err := f.client.namenode.Execute("fsync", req, resp)
+	if err != nil {
+		return &os.PathError{Op: "hsync", Path: f.name, Err: interpretException(err)}
+	}
+
+	return nil
+}
+
+// recordFailure marks the writer unusable when err is a pipeline failure, and
+// returns err unchanged so call sites can simply wrap their returns with it.
+func (f *FileWriter) recordFailure(err error) error {
+	if err != nil && f.failure == nil && errors.Is(err, transfer.ErrWritePipelineFailed) {
+		f.failure = err
+	}
+
+	return err
+}
+
+// Abandon gives up the block currently being written, rolling the file back to
+// the last fully finalized block. It is meant to be called after Write, Flush
+// or Close returns an error wrapping ErrWritePipelineFailed.
+//
+// The namenode drops the incomplete block, so no partially replicated data is
+// left in the file. The file itself stays under construction (its lease is
+// still held by this client); the caller can Append again on the same Client,
+// call Client.RecoverLease to close it, or Client.Remove to delete it.
+//
+// Local state is discarded before the namenode call, so if Abandon itself
+// fails the block may still be registered on the namenode until the lease is
+// recovered or expires.
+//
+// After a successful Abandon the FileWriter is permanently unusable.
+func (f *FileWriter) Abandon() error {
+	if f.abandoned {
+		return &os.PathError{Op: "abandon", Path: f.name, Err: os.ErrClosed}
+	}
+	if f.blockWriter == nil {
+		return &os.PathError{Op: "abandon", Path: f.name, Err: errors.New("no block in flight to abandon")}
+	}
+
+	// Drop local state first so no socket or goroutine survives, even if the
+	// namenode rejects the request.
+	block := f.blockWriter.Block.GetB()
+	f.blockWriter.Abort()
+	f.blockWriter = nil
+
+	req := &hdfs.AbandonBlockRequestProto{
+		B:      block,
+		Src:    proto.String(f.name),
+		Holder: proto.String(f.client.namenode.ClientName),
+		FileId: f.fileId,
+	}
+	resp := &hdfs.AbandonBlockResponseProto{}
+
+	if err := f.client.namenode.Execute("abandonBlock", req, resp); err != nil {
+		return &os.PathError{Op: "abandon", Path: f.name, Err: interpretException(err)}
+	}
+
+	f.abandoned = true
+	f.failure = nil
 	return nil
 }
 
@@ -339,8 +528,40 @@ func (f *FileWriter) startNewBlock() error {
 		UseDatanodeHostname: f.client.options.UseDatanodeHostname,
 		DialFunc:            dialFunc,
 	}
+	f.applyRecoveryOptions(f.blockWriter)
 
 	return f.blockWriter.SetDeadline(f.deadline)
+}
+
+// applyRecoveryOptions turns on pipeline recovery for the block writer when
+// the client is configured for it.
+func (f *FileWriter) applyRecoveryOptions(bw *transfer.BlockWriter) {
+	if !f.client.options.DatanodeRecovery {
+		return
+	}
+
+	bw.Recover = true
+	bw.RecoveryStampFunc = f.recoveryStampFunc()
+}
+
+// recoveryStampFunc returns the callback BlockWriter uses before a recovery
+// handshake: it asks the namenode for a fresh generation stamp (and access
+// token) via updateBlockForPipeline, the same RPC the Java client uses to
+// roll the generation stamp forward during pipeline recovery.
+func (f *FileWriter) recoveryStampFunc() func(*hdfs.ExtendedBlockProto) (*hdfs.LocatedBlockProto, error) {
+	return func(block *hdfs.ExtendedBlockProto) (*hdfs.LocatedBlockProto, error) {
+		req := &hdfs.UpdateBlockForPipelineRequestProto{
+			Block:      block,
+			ClientName: proto.String(f.client.namenode.ClientName),
+		}
+		resp := &hdfs.UpdateBlockForPipelineResponseProto{}
+
+		if err := f.client.namenode.Execute("updateBlockForPipeline", req, resp); err != nil {
+			return nil, err
+		}
+
+		return resp.GetBlock(), nil
+	}
 }
 
 func (f *FileWriter) finalizeBlock() error {

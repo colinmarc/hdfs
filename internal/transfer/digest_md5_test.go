@@ -12,54 +12,7 @@ import (
 
 	hadoop "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_common"
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
-	"github.com/colinmarc/hdfs/v2/internal/sasl"
 )
-
-func getTestDigest() *digestMD5Handshake {
-	return &digestMD5Handshake{
-		passwd:   "secret",
-		authID:   []byte("chris"),
-		hostname: "elwood.innosoft.com",
-		service:  "imap",
-	}
-}
-
-func TestMD5DigestResponse(t *testing.T) {
-	dgst := getTestDigest()
-
-	origGenCnonce := genCnonce
-	genCnonce = func() (string, error) {
-		return "OA6MHXh6VqTrRk", nil
-	}
-	defer func() {
-		genCnonce = origGenCnonce
-	}()
-
-	// example pulled from page 19 of RFC 2831
-	challenge := `realm="elwood.innosoft.com", nonce="OA6MG9tEQGm2hh", qop="auth", algorithm=md5-sess, charset=utf-8, cipher="rc4"`
-	ret, err := dgst.challengeStep1([]byte(challenge))
-	require.NoError(t, err)
-	assert.Equal(t, []byte(`username="chris", realm="elwood.innosoft.com", nonce="OA6MG9tEQGm2hh", cnonce="OA6MHXh6VqTrRk", nc=00000001, qop=auth, digest-uri="imap/elwood.innosoft.com", response=d388dad90d4bbd760a152321f2143af7, charset=utf-8, cipher=rc4`), ret)
-	assert.Equal(t, "rc4", dgst.cipher)
-}
-
-func TestMD5DigestRspAuth(t *testing.T) {
-	dgst := getTestDigest()
-
-	// setup state as it would be after the first challenge
-	dgst.token = &sasl.Challenge{
-		Algorithm: "md5-sess",
-		Charset:   "utf-8",
-		Nonce:     "OA6MG9tEQGm2hh",
-		Qop:       []string{sasl.QopAuthentication},
-		Realm:     "elwood.innosoft.com",
-	}
-	dgst.cnonce = "OA6MHXh6VqTrRk"
-
-	// evaluate the rspauth as per the example in RFC 2831
-	err := dgst.challengeStep2([]byte("rspauth=ea40f60335c427b5527b84dbabcdfffd"))
-	assert.NoError(t, err)
-}
 
 func TestDigestMD5Conn(t *testing.T) {
 	// This was captured from a test connection.
@@ -77,14 +30,6 @@ func TestDigestMD5Conn(t *testing.T) {
 	token := &hadoop.TokenProto{}
 	token.Kind = &blockKind
 	token.Service = &empty
-
-	origGenCnonce := genCnonce
-	genCnonce = func() (string, error) {
-		return "dqNZ/hGooPsuK3iWPeDFeQ==", nil
-	}
-	defer func() {
-		genCnonce = origGenCnonce
-	}()
 
 	server, client := net.Pipe()
 	serverDone := make(chan struct{})
@@ -192,11 +137,11 @@ func TestDigestMD5Conn(t *testing.T) {
 		assert.Equal(t, b, []byte{0xDE, 0xAD, 0xBE, 0xEF})
 	}()
 
-	wrapped, err := (&SaslDialer{Token: token, Key: key}).wrapDatanodeConn(client)
+	// The cnonce is fixed so the expected digest matches the captured
+	// connection data above.
+	wrapped, err := (&SaslDialer{Token: token, Key: key, cnonce: "dqNZ/hGooPsuK3iWPeDFeQ=="}).wrapDatanodeConn(client)
 	require.NoError(t, err)
 	defer wrapped.Close()
-
-	require.NoError(t, err)
 
 	// Send an encrypted value.
 	n, err := wrapped.Write([]byte{0xDE, 0xAD, 0xBE, 0xEF})

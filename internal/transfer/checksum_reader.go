@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"time"
@@ -47,6 +48,10 @@ func (cr *ChecksumReader) ReadChecksum() ([]byte, error) {
 		cr.datanodes = newDatanodeFailover(datanodes)
 	}
 
+	if cr.datanodes.numRemaining() == 0 {
+		return nil, errors.New("no datanodes available for block")
+	}
+
 	for cr.datanodes.numRemaining() > 0 {
 		address := cr.datanodes.next()
 		checksum, err := cr.readChecksum(address)
@@ -55,15 +60,17 @@ func (cr *ChecksumReader) ReadChecksum() ([]byte, error) {
 			continue
 		}
 
+		cr.datanodes.clearFailure()
 		return checksum, nil
 	}
 
-	err := cr.datanodes.lastError()
-	if err != nil {
-		err = errors.New("No available datanodes for block.")
+	// Preserve the underlying failure so callers can tell a broken cluster
+	// apart from a block that simply has no checksum response.
+	if err := cr.datanodes.lastError(); err != nil {
+		return nil, fmt.Errorf("no available datanodes for block: %w", err)
 	}
 
-	return nil, err
+	return nil, errors.New("no available datanodes for block")
 }
 
 func (cr *ChecksumReader) readChecksum(address string) ([]byte, error) {
@@ -75,6 +82,7 @@ func (cr *ChecksumReader) readChecksum(address string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer conn.Close()
 
 	err = conn.SetDeadline(cr.deadline)
 	if err != nil {
@@ -89,6 +97,12 @@ func (cr *ChecksumReader) readChecksum(address string) ([]byte, error) {
 	resp, err := cr.readBlockChecksumResponse(conn)
 	if err != nil {
 		return nil, err
+	}
+
+	if resp.GetStatus() != hdfs.Status_SUCCESS {
+		return nil, fmt.Errorf("checksum failed: %s (%s)", resp.GetStatus().String(), resp.GetMessage())
+	} else if resp.GetChecksumResponse() == nil {
+		return nil, errors.New("invalid checksum response: missing checksum response")
 	}
 
 	return resp.GetChecksumResponse().GetBlockChecksum(), nil

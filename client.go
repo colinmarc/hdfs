@@ -341,6 +341,13 @@ func New(address string) (*Client, error) {
 
 	options.User = u.Username
 
+	// Like the Java client, HADOOP_USER_NAME overrides the OS user under
+	// simple authentication. This makes it possible to act as another user
+	// (e.g. the superuser) without changing the local account.
+	if envUser := os.Getenv("HADOOP_USER_NAME"); envUser != "" {
+		options.User = envUser
+	}
+
 	if tokenFile := os.Getenv("HADOOP_TOKEN_FILE_LOCATION"); tokenFile != "" {
 		token, err := LoadDelegationTokenFile(tokenFile)
 		if err != nil {

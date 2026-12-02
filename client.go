@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/ioutil"
 	"net"
+	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"os/user"
 	"runtime"
@@ -42,6 +44,9 @@ type Client struct {
 
 	defaults      *hdfs.FsServerDefaultsProto
 	encryptionKey *hdfs.DataEncryptionKeyProto
+
+	// http is used for KMS requests (required for HDFS encryption zones).
+	http *http.Client
 
 	// delegation token state; token is nil unless the client authenticated
 	// using a delegation token.
@@ -276,7 +281,17 @@ func NewClient(options ClientOptions) (*Client, error) {
 		return nil, err
 	}
 
-	c := &Client{namenode: namenode, options: options, token: options.Token}
+	// We need cookies to access KMS (required for HDFS encrypted zone).
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		namenode.Close()
+		return nil, errors.New("cant create cookie jar")
+	}
+
+	// Not extending ClientOptions to preserve compatibility, so timeouts not configured.
+	http := &http.Client{Jar: jar}
+
+	c := &Client{namenode: namenode, options: options, http: http, token: options.Token}
 
 	if options.Token != nil {
 		if err := c.startTokenRenewal(); err != nil {

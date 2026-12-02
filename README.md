@@ -77,6 +77,12 @@ and macOS, `.zip` for Windows), or install with Go:
 go install github.com/colinmarc/hdfs/v2/cmd/hdfs@latest
 ```
 
+> [!NOTE]
+> The Go module path is still `github.com/colinmarc/hdfs/v2`, even though the
+> canonical repository is now `wgzhao/hdfs`. Keep using that path in
+> `go install`, `go get` and `import` statements — it redirects to this
+> repository, so existing users can upgrade without changing their imports.
+
 Then use it like you would `hadoop fs`:
 
 ```bash

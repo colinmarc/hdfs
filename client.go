@@ -45,7 +45,7 @@ type Client struct {
 
 	// delegation token state; token is nil unless the client authenticated
 	// using a delegation token.
-	token       *security.Token
+	token       *Token
 	tokenExpiry time.Time
 	tokenMaxAge time.Duration
 
@@ -124,12 +124,13 @@ type ClientOptions struct {
 	// token obtained via GetDelegationToken can be used directly; tokens
 	// stored in a Hadoop token file (as referenced by the
 	// HADOOP_TOKEN_FILE_LOCATION environment variable) can be loaded with
-	// LoadCredentialsFile and Credentials.GetToken.
+	// LoadDelegationTokenFile, or with LoadCredentialsFile and
+	// Credentials.GetToken.
 	//
 	// If the token's expiry can be determined (which is the case for
 	// HDFS_DELEGATION_TOKEN), the client will renew it automatically before
 	// it expires, as long as the client is kept open.
-	Token *security.Token
+	Token *Token
 }
 
 // ClientOptionsFromConf attempts to load any relevant configuration options
@@ -330,12 +331,7 @@ func New(address string) (*Client, error) {
 	options.User = u.Username
 
 	if tokenFile := os.Getenv("HADOOP_TOKEN_FILE_LOCATION"); tokenFile != "" {
-		creds, err := security.LoadCredentialsFile(tokenFile)
-		if err != nil {
-			return nil, err
-		}
-
-		token, err := creds.GetToken("HDFS_DELEGATION_TOKEN")
+		token, err := LoadDelegationTokenFile(tokenFile)
 		if err != nil {
 			return nil, fmt.Errorf("HADOOP_TOKEN_FILE_LOCATION is set, but %s", err)
 		}
@@ -463,9 +459,9 @@ func (c *Client) wrapDatanodeDial(dc dialContext, token *hadoop.TokenProto) (dia
 	return dc, nil
 }
 
-// tokenToProto converts a security.Token into the protobuf representation
+// tokenToProto converts a Token into the protobuf representation
 // used on the wire.
-func tokenToProto(t *security.Token) *hadoop.TokenProto {
+func tokenToProto(t *Token) *hadoop.TokenProto {
 	if t == nil {
 		return nil
 	}
@@ -482,9 +478,8 @@ func tokenToProto(t *security.Token) *hadoop.TokenProto {
 // GetDelegationToken requests a new delegation token from the namenode. If
 // renewer is non-empty, the given user becomes the token's renewer (the only
 // one allowed to renew it besides the owner). The returned token can be
-// passed to another Client via ClientOptions.Token, or serialized with
-// e.g. tokenFileWriter for use with HADOOP_TOKEN_FILE_LOCATION.
-func (c *Client) GetDelegationToken(renewer string) (*security.Token, error) {
+// passed to another Client via ClientOptions.Token.
+func (c *Client) GetDelegationToken(renewer string) (*Token, error) {
 	req := &hadoop.GetDelegationTokenRequestProto{Renewer: proto.String(renewer)}
 	resp := &hadoop.GetDelegationTokenResponseProto{}
 
@@ -498,7 +493,7 @@ func (c *Client) GetDelegationToken(renewer string) (*security.Token, error) {
 		return nil, errors.New("namenode returned no delegation token")
 	}
 
-	return &security.Token{
+	return &Token{
 		Identifier: token.GetIdentifier(),
 		Password:   token.GetPassword(),
 		Kind:       token.GetKind(),
@@ -511,7 +506,7 @@ func (c *Client) GetDelegationToken(renewer string) (*security.Token, error) {
 // renewer may renew it; the client must be authenticated as one of them
 // (which is the case when it authenticated using the same token, or with
 // kerberos credentials of the owner).
-func (c *Client) RenewDelegationToken(t *security.Token) (time.Time, error) {
+func (c *Client) RenewDelegationToken(t *Token) (time.Time, error) {
 	req := &hadoop.RenewDelegationTokenRequestProto{Token: tokenToProto(t)}
 	resp := &hadoop.RenewDelegationTokenResponseProto{}
 
@@ -525,7 +520,7 @@ func (c *Client) RenewDelegationToken(t *security.Token) (time.Time, error) {
 
 // CancelDelegationToken cancels the given delegation token, invalidating it
 // immediately. Only the token's owner or its renewer may cancel it.
-func (c *Client) CancelDelegationToken(t *security.Token) error {
+func (c *Client) CancelDelegationToken(t *Token) error {
 	req := &hadoop.CancelDelegationTokenRequestProto{Token: tokenToProto(t)}
 	resp := &hadoop.CancelDelegationTokenResponseProto{}
 

@@ -33,6 +33,31 @@ fmt.Println(string(buf))
 
 For complete documentation, check out the [Godoc][1].
 
+Writing and syncing data
+------------------------
+
+`FileWriter` is buffered; call `Close` once, after all data has been written.
+Two methods provide the Java client's `hflush` and `hsync` semantics:
+
+* `FileWriter.Sync()` is `hflush`: it sends any buffered data to the datanodes
+  with the sync flag set and waits for the whole pipeline to acknowledge it,
+  so the data becomes visible to new readers. The file length recorded on the
+  namenode (what `Stat` returns) does not change.
+* `FileWriter.Hsync()` is `hsync`: like `Sync`, and in addition calls the
+  namenode's `fsync` RPC, so the current file length is persisted on the
+  namenode and immediately visible to `Stat`.
+
+Both may block on the network, and can return a timeout error if a deadline
+has been set. Neither replaces `Close`, which must still be called once all
+data has been written. `FileWriter.Flush()` only drains buffered data to the
+datanodes; unlike `Sync`, it does not make that data visible to readers.
+
+```go
+w, _ := client.Create("/tmp/job-output")
+w.Write([]byte("checkpoint 1\n"))
+w.Sync() // new readers can see the checkpoint, even before Close
+```
+
 The `hdfs` Binary
 -----------------
 

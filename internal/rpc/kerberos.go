@@ -6,6 +6,7 @@ import (
 	"net"
 	"regexp"
 	"sort"
+	"strings"
 
 	hadoop "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_common"
 	"github.com/colinmarc/hdfs/v2/internal/sasl"
@@ -170,11 +171,79 @@ func (c *NamenodeConnection) readSaslResponse(expectedState hadoop.RpcSaslProto_
 	return resp, nil
 }
 
+// hostResolver abstracts the DNS lookups used to resolve an SPN host, so the
+// resolution logic can be tested without depending on real DNS.
+type hostResolver interface {
+	LookupAddr(addr string) ([]string, error)
+	LookupHost(host string) ([]string, error)
+}
+
+type netHostResolver struct{}
+
+func (netHostResolver) LookupAddr(addr string) ([]string, error) { return net.LookupAddr(addr) }
+func (netHostResolver) LookupHost(host string) ([]string, error) { return net.LookupHost(host) }
+
+var defaultHostResolver hostResolver = netHostResolver{}
+
+// resolveSPNHost mirrors Hadoop's SecurityUtil.getServerPrincipal(String,
+// InetAddress): when the namenode is configured by IP, the SPN host is the
+// reverse-resolved name. An explicitly configured hostname is trusted as-is,
+// since replacing it with a PTR name that differs from the principal in the
+// KDC would break an otherwise working connection.
+func resolveSPNHost(host string, resolver hostResolver) string {
+	if net.ParseIP(host) == nil {
+		return host
+	}
+
+	names, err := resolver.LookupAddr(host)
+	if err != nil {
+		return host
+	}
+	for _, name := range names {
+		name = strings.TrimSuffix(name, ".")
+		if forwardConfirms(name, host, resolver) {
+			return name
+		}
+	}
+	return host
+}
+
+// forwardConfirms implements forward-confirmed reverse DNS: a PTR name is
+// only accepted if it resolves back to the original IP. A hostname may have
+// several addresses (for example both A and AAAA records), so a single match
+// is sufficient.
+func forwardConfirms(name, addr string, resolver hostResolver) bool {
+	ip := net.ParseIP(addr)
+	if ip == nil {
+		return false
+	}
+
+	addrs, err := resolver.LookupHost(name)
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if resolved := net.ParseIP(a); resolved != nil && resolved.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// spnHost returns the host to substitute into the SPN. DNS resolution is
+// skipped entirely when the configured SPN does not use the '_HOST' wildcard.
+func (c *NamenodeConnection) spnHost() string {
+	host, _, _ := net.SplitHostPort(c.host.address)
+	if strings.Contains(c.kerberosServicePrincipleName, "_HOST") {
+		return resolveSPNHost(host, defaultHostResolver)
+	}
+	return host
+}
+
 // getKerberosTicket returns an initial kerberos negotiation token and the
 // paired session key, along with an error if any occured.
 func (c *NamenodeConnection) getKerberosTicket() (spnego.NegTokenInit, krbtypes.EncryptionKey, error) {
-	host, _, _ := net.SplitHostPort(c.host.address)
-	spn := replaceSPNHostWildcard(c.kerberosServicePrincipleName, host)
+	spn := replaceSPNHostWildcard(c.kerberosServicePrincipleName, c.spnHost())
 
 	ticket, key, err := c.kerberosClient.GetServiceTicket(spn)
 	if err != nil {

@@ -274,7 +274,18 @@ valid across the lifetime of a long-running process, up to the cluster's
 Tokens are also available to library users: pass `ClientOptions.Token`
 directly, or create/renew/cancel tokens programmatically with
 `Client.GetDelegationToken`, `Client.RenewDelegationToken` and
-`Client.CancelDelegationToken`.
+`Client.CancelDelegationToken`. To reuse a token file, load it with
+`LoadDelegationTokenFile`:
+
+    token, err := hdfs.LoadDelegationTokenFile("/tmp/dt.token")
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    client, err := hdfs.NewClient(hdfs.ClientOptions{
+        Addresses: []string{"namenode:9000"},
+        Token:     token,
+    })
 
 Development and testing
 -----------------------

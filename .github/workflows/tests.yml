@@ -80,11 +80,14 @@ jobs:
     # TRANSPARENT_ENCRYPTION and HADOOP_CONF_DIR to GITHUB_ENV.
     - name: install-hdfs.sh
       run: ./.github/scripts/install-hdfs.sh
+      # Environment names must match what install-hdfs.sh consumes; in
+      # particular it reads DATA_TRANSFER_PROTECTION (not TRANSFER_PROTECTION)
+      # to mirror the dfs.data.transfer.protection property.
       env:
         HADOOP_VERSION: ${{ matrix.hadoop_version }}
         KERBEROS: ${{ matrix.kerberos }}
         RPC_PROTECTION: ${{ matrix.rpc_protection }}
-        TRANSFER_PROTECTION: ${{ matrix.transfer_protection }}
+        DATA_TRANSFER_PROTECTION: ${{ matrix.transfer_protection }}
         AES: ${{ matrix.aes }}
 
     # Similarly, this step adds the bats binary to GITHUB_PATH.

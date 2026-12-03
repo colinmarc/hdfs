@@ -13,10 +13,10 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code || steps.dispatch.outputs.code }}
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
     # Documentation, images, and other non-code files do not affect the test
     # suite, so skip the expensive jobs for those changes.
-    - uses: dorny/paths-filter@v3
+    - uses: dorny/paths-filter@v4
       id: filter
       if: github.event_name == 'pull_request'
       with:
@@ -67,13 +67,13 @@ jobs:
             transfer_protection: privacy
             aes: true
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-go@v5
+    - uses: actions/checkout@v5
+    - uses: actions/setup-go@v6
       with:
         go-version-file: go.mod
     # Hadoop 3.4 supports Java 8 and 11; pin 11 rather than relying on the
     # runner's default JDK.
-    - uses: actions/setup-java@v4
+    - uses: actions/setup-java@v5
       with:
         distribution: temurin
         java-version: "11"
@@ -145,8 +145,8 @@ jobs:
           - goos: windows
             goarch: arm64
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-go@v5
+    - uses: actions/checkout@v5
+    - uses: actions/setup-go@v6
       with:
         go-version-file: go.mod
 

@@ -23,8 +23,10 @@ clean-protos:
 hdfs: clean $(SOURCES)
 	go build -ldflags "-X main.version=$(TAG)" ./cmd/hdfs
 
+# The race detector plus SASL privacy/integrity encryption can push the
+# root package past 30s, so leave enough headroom for the secure jobs.
 test: hdfs
-	go test -v -race -timeout 30s ./...
+	go test -v -race -timeout 300s ./...
 	bats ./cmd/hdfs/test/*.bats
 
 clean:

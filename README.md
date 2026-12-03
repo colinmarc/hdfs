@@ -55,7 +55,8 @@ For complete documentation, check out the [Go reference][1].
   and works with `os.IsNotExist` and friends.
 - **Production security.** Kerberos (SASL DIGEST-MD5), delegation tokens with
   automatic renewal, SASL integrity/privacy, AES-CTR data-transfer encryption,
-  and block-token access to datanodes.
+  KMS-backed encryption zones (transparent data encryption), and block-token
+  access to datanodes.
 - **Broad HDFS coverage.** Buffered reads and writes with `hflush`/`hsync`
   semantics, append, snapshots, POSIX ACLs, extended attributes, truncate,
   replication control, checksums, content summaries and filesystem stats.
@@ -153,6 +154,7 @@ func main() {
 | Kerberos (DIGEST-MD5) | Yes | Yes |
 | Delegation tokens with auto-renewal | Yes | Yes |
 | SASL integrity / AES-CTR privacy | Yes | Yes |
+| Encryption zones (KMS-backed TDE) | Yes | transparent |
 | Snapshots | Yes | Yes |
 | POSIX ACLs | Yes | `getfacl`, `setfacl` |
 | Extended attributes (xattrs) | Yes | `getfattr`, `setfattr` |
@@ -182,6 +184,30 @@ w, _ := client.Create("/tmp/job-output")
 w.Write([]byte("checkpoint 1\n"))
 w.Sync() // new readers can see the checkpoint, even before Close
 ```
+
+By default, a datanode failure mid-write is fail-fast: the writer stops
+accepting data, and `Close` returns `ErrWritePipelineFailed` instead of
+completing a truncated file. Use `IsErrWritePipelineFailed` to test for it,
+and `Abandon` to drop the partially written block before retrying or removing
+the file. Set `ClientOptions.DatanodeRecovery` to opt into best-effort
+recovery instead: the failed datanode is removed from the pipeline, the client
+reconnects to the remaining replicas with the recovery handshake, replays any
+unacknowledged packets, and continues writing — a subset of what the Java
+client does.
+
+## Encryption zones
+
+Files inside an HDFS encryption zone are encrypted and decrypted transparently.
+When the namenode reports an encrypted file, the client fetches the encrypted
+data encryption key from the KMS named by the cluster's
+`dfs.encryption.key.provider.uri`, unwraps it, and applies AES-CTR
+(`AES/CTR/NoPadding`) to reads, writes and appends. This also covers the
+command-line client, so `hdfs cat`, `put` and `get` work on encrypted files
+unchanged.
+
+No extra client options are needed on a simple-auth cluster. On a Kerberized
+cluster, KMS requests authenticate with the configured `KerberosClient` using
+SPNEGO. Only the AES-CTR cipher suite is supported.
 
 ## Performance
 

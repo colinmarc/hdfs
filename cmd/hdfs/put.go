@@ -11,7 +11,7 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func put(args []string) {
+func put(args []string, force bool) {
 	if len(args) < 2 {
 		fatalWithUsage()
 	}
@@ -35,7 +35,7 @@ func put(args []string) {
 
 	for _, arg := range args[:len(args)-1] {
 		if arg == "-" {
-			putFromStdin(client, dest)
+			putFromStdin(client, dest, force)
 			continue
 		}
 
@@ -44,16 +44,17 @@ func put(args []string) {
 			fatal(err)
 		}
 
-		putFromFile(client, source, dest)
+		putFromFile(client, source, dest, force)
 	}
 }
 
-func putFromStdin(client *hdfs.Client, dest string) {
-	// If the destination exists, regardless of what it is, bail out.
+func putFromStdin(client *hdfs.Client, dest string, force bool) {
+	// If the destination exists, regardless of what it is, bail out unless
+	// -f was given (in which case it is overwritten atomically below).
 	_, err := client.Stat(dest)
-	if err == nil {
+	if err == nil && !force {
 		fatal(&os.PathError{"put", dest, os.ErrExist})
-	} else if !os.IsNotExist(err) {
+	} else if err != nil && !os.IsNotExist(err) {
 		fatal(err)
 	}
 
@@ -65,7 +66,7 @@ func putFromStdin(client *hdfs.Client, dest string) {
 		}
 	}
 
-	writer, err := client.Create(dest)
+	writer, err := createForPut(client, dest, force)
 	if err != nil {
 		fatal(err)
 	}
@@ -80,7 +81,7 @@ func putFromStdin(client *hdfs.Client, dest string) {
 	}
 }
 
-func putFromFile(client *hdfs.Client, source string, dest string) {
+func putFromFile(client *hdfs.Client, source string, dest string, force bool) {
 	// If the destination is an existing directory, place it inside. Otherwise,
 	// the destination is really the parent directory, and we need to rename the
 	// source directory as we copy.
@@ -88,7 +89,7 @@ func putFromFile(client *hdfs.Client, source string, dest string) {
 	if err == nil {
 		if existing.IsDir() {
 			dest = path.Join(dest, filepath.Base(source))
-		} else {
+		} else if !force {
 			fatal(&os.PathError{"mkdir", dest, os.ErrExist})
 		}
 	} else if !os.IsNotExist(err) {
@@ -112,7 +113,7 @@ func putFromFile(client *hdfs.Client, source string, dest string) {
 		if fi.IsDir() {
 			client.Mkdir(fullDest, mode)
 		} else {
-			writer, err := client.Create(fullDest)
+			writer, err := createForPut(client, fullDest, force)
 			if err != nil {
 				return err
 			}
@@ -140,6 +141,16 @@ func putFromFile(client *hdfs.Client, source string, dest string) {
 	if err != nil {
 		fatal(err)
 	}
+}
+
+// createForPut opens dest for writing. With force, the namenode truncates an
+// existing file in the same RPC (CREATE|OVERWRITE) rather than rejecting it,
+// matching the Java client's `put -f` behavior.
+func createForPut(client *hdfs.Client, dest string, force bool) (*hdfs.FileWriter, error) {
+	if force {
+		return client.CreateWithOverwrite(dest)
+	}
+	return client.Create(dest)
 }
 
 // closeWriter retries Close while the namenode reports that the file is still

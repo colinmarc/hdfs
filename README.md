@@ -262,9 +262,9 @@ unix verbs:
       get SOURCE... DEST
       getmerge [-n] SOURCE DEST
       copyToLocal SOURCE... DEST
-      put SOURCE... DEST
-      copyFromLocal SOURCE... DEST
-      moveFromLocal SOURCE... DEST
+      put [-f] SOURCE... DEST
+      copyFromLocal [-f] SOURCE... DEST
+      moveFromLocal [-f] SOURCE... DEST
       moveToLocal SOURCE DEST
       appendToFile SOURCE... DEST
       cp [-fpd] SOURCE... DEST

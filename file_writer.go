@@ -83,16 +83,40 @@ func (c *Client) Create(name string) (*FileWriter, error) {
 	return c.CreateFile(name, replication, blockSize, 0644)
 }
 
+// CreateWithOverwrite opens a file in HDFS with the default replication,
+// block size, and permissions (0644), truncating and overwriting name if it
+// already exists. Unlike Create, an existing destination is not an error.
+//
+// The truncation is performed atomically by the namenode (CREATE|OVERWRITE),
+// matching `hdfs dfs -put -f`; callers do not need to remove the old file
+// first. As with Create, Close must be called after all data has been written.
+func (c *Client) CreateWithOverwrite(name string) (*FileWriter, error) {
+	defaults, err := c.fetchDefaults()
+	if err != nil {
+		return nil, err
+	}
+
+	replication := int(defaults.GetReplication())
+	blockSize := int64(defaults.GetBlockSize())
+	return c.createFileWithFlag(name, replication, blockSize, 0644,
+		uint32(hdfs.CreateFlagProto_CREATE|hdfs.CreateFlagProto_OVERWRITE))
+}
+
 // CreateFile opens a new file in HDFS with the given replication, block size,
 // and permissions, and returns an io.WriteCloser for writing to it. Because of
 // the way that HDFS writes are buffered and acknowledged asynchronously, it is
 // very important that Close is called after all data has been written.
 func (c *Client) CreateFile(name string, replication int, blockSize int64, perm os.FileMode) (*FileWriter, error) {
+	return c.createFileWithFlag(name, replication, blockSize, perm,
+		uint32(hdfs.CreateFlagProto_CREATE))
+}
+
+func (c *Client) createFileWithFlag(name string, replication int, blockSize int64, perm os.FileMode, createFlag uint32) (*FileWriter, error) {
 	createReq := &hdfs.CreateRequestProto{
 		Src:                   proto.String(name),
 		Masked:                &hdfs.FsPermissionProto{Perm: proto.Uint32(uint32(perm))},
 		ClientName:            proto.String(c.namenode.ClientName),
-		CreateFlag:            proto.Uint32(1),
+		CreateFlag:            proto.Uint32(createFlag),
 		CreateParent:          proto.Bool(false),
 		Replication:           proto.Uint32(uint32(replication)),
 		BlockSize:             proto.Uint64(uint64(blockSize)),

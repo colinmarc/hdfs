@@ -304,6 +304,12 @@ OUT
   assert_output "cp [-fpd] SOURCE... DEST"
 }
 
+@test "usage put" {
+  run $HDFS usage put
+  assert_success
+  assert_output "put [-f] SOURCE... DEST"
+}
+
 teardown() {
   $HDFS rm -r $TEST_DIR
 }

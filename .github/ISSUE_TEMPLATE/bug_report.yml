@@ -1,0 +1,100 @@
+name: Bug report
+description: Report a problem with HDFS for Go
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Do not use this form for security vulnerabilities.** Please report
+        those privately as described in
+        [SECURITY.md](https://github.com/wgzhao/hdfs/blob/master/SECURITY.md).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the commands or a minimal Go program that triggers the problem.
+      placeholder: |
+        1. hdfs ls /path
+        2. ...
+    validations:
+      required: true
+
+  - type: input
+    id: client-version
+    attributes:
+      label: HDFS for Go version
+      description: The output of `hdfs --version`, or the module version you depend on.
+      placeholder: v2.8.0
+    validations:
+      required: true
+
+  - type: input
+    id: hadoop-version
+    attributes:
+      label: Hadoop / HDFS version
+      placeholder: Hadoop 3.3.6
+    validations:
+      required: true
+
+  - type: dropdown
+    id: auth
+    attributes:
+      label: Authentication
+      options:
+        - Simple authentication
+        - Kerberos
+        - Delegation token
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: protection
+    attributes:
+      label: RPC / data-transfer protection
+      description: The configured `hadoop.rpc.protection` or `dfs.data.transfer.protection` level.
+      options:
+        - Not enabled
+        - authentication
+        - integrity
+        - privacy
+        - Not sure
+    validations:
+      required: false
+
+  - type: input
+    id: platform
+    attributes:
+      label: OS and architecture
+      placeholder: Linux amd64, macOS arm64, Windows amd64, ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Remove credentials, tokens and other sensitive data before pasting.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I have searched existing issues and this is not a duplicate.
+          required: true

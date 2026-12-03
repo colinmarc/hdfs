@@ -1,9 +1,15 @@
-<img src="docs/gopher.png" alt="gopher" align="right" width="200"/>
+<img src="docs/gopher.png" alt="Go gopher dressed as a Hadoop elephant" align="right" width="200"/>
 
-HDFS for Go
-===========
+# HDFS for Go
 
-[![GoDoc](https://godoc.org/github.com/colinmarc/hdfs/web?status.svg)](https://godoc.org/github.com/colinmarc/hdfs/v2) [![build](https://github.com/wgzhao/hdfs/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/wgzhao/hdfs/actions/workflows/tests.yml)
+**A native Go client and command-line tool for HDFS — no JVM and no Hadoop installation required.**
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/colinmarc/hdfs/v2.svg)](https://pkg.go.dev/github.com/colinmarc/hdfs/v2)
+[![build](https://github.com/wgzhao/hdfs/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/wgzhao/hdfs/actions/workflows/tests.yml)
+[![Release](https://img.shields.io/github/v/release/wgzhao/hdfs)](https://github.com/wgzhao/hdfs/releases)
+[![Go version](https://img.shields.io/github/go-mod/go-version/wgzhao/hdfs)](go.mod)
+[![License](https://img.shields.io/github/license/wgzhao/hdfs)](LICENSE.txt)
+![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue)
 
 > [!NOTE]
 > This project was originally created by Colin Marc and is now maintained by
@@ -11,11 +17,15 @@ HDFS for Go
 > [wgzhao/hdfs](https://github.com/wgzhao/hdfs); the former `colinmarc/hdfs`
 > location redirects here.
 
-This is a native golang client for hdfs. It connects directly to the namenode using
-the protocol buffers API.
+HDFS for Go speaks the Hadoop protobuf RPC protocol directly to the namenode
+and the data-transfer protocol directly to datanodes. There is no JVM, no
+Hadoop install, and no cgo — just a small, fast Go library and a single static
+binary.
 
-It tries to be idiomatic by aping the stdlib `os` package, where possible, and
-implements the interfaces from it, including `os.FileInfo` and `os.PathError`.
+The library deliberately mirrors the standard library's `os` package, where
+possible, and implements its interfaces, including `os.FileInfo` and
+`os.PathError`. If you know your way around a local filesystem, you already
+know your way around HDFS.
 
 Here's what it looks like in action:
 
@@ -31,10 +41,125 @@ fmt.Println(string(buf))
 // => Abominable are the tumblers into which he pours his poison.
 ```
 
-For complete documentation, check out the [Godoc][1].
+For complete documentation, check out the [Go reference][1].
 
-Writing and syncing data
-------------------------
+## Why HDFS for Go?
+
+- **No JVM, no Hadoop install.** The library and CLI are pure Go and
+  cross-compile to a single dependency-free binary. Nothing needs to be
+  installed on the machine that talks to HDFS.
+- **Fast.** Starting `hdfs` costs milliseconds instead of the seconds the JVM
+  needs, which makes it a practical drop-in for shell scripts and CI jobs.
+- **Idiomatic Go.** `Open`, `Create`, `Stat`, `ReadDir`, `Mkdir`, `Remove`,
+  `Walk`, `Chmod`, `Chown` — an `os`-style API that returns `*os.PathError`
+  and works with `os.IsNotExist` and friends.
+- **Production security.** Kerberos (SASL DIGEST-MD5), delegation tokens with
+  automatic renewal, SASL integrity/privacy, AES-CTR data-transfer encryption,
+  and block-token access to datanodes.
+- **Broad HDFS coverage.** Buffered reads and writes with `hflush`/`hsync`
+  semantics, append, snapshots, POSIX ACLs, extended attributes, truncate,
+  replication control, checksums, content summaries and filesystem stats.
+- **Portable.** Linux, macOS and Windows on amd64 and arm64, with release
+  archives for every target — including native Apple Silicon.
+- **Battle-tested.** The end-to-end test suite runs against a real Hadoop 3.x
+  cluster in CI, including Kerberos, RPC protection, data-transfer protection
+  and AES variants.
+
+## Quick start
+
+### Command line
+
+Grab the archive for your platform from the
+[releases page](https://github.com/wgzhao/hdfs/releases) (`.tar.gz` for Linux
+and macOS, `.zip` for Windows), or install with Go:
+
+```bash
+go install github.com/colinmarc/hdfs/v2/cmd/hdfs@latest
+```
+
+> [!NOTE]
+> The Go module path is still `github.com/colinmarc/hdfs/v2`, even though the
+> canonical repository is now `wgzhao/hdfs`. Keep using that path in
+> `go install`, `go get` and `import` statements — it redirects to this
+> repository, so existing users can upgrade without changing their imports.
+
+Then use it like you would `hadoop fs`:
+
+```bash
+hdfs ls /
+hdfs mkdir -p /tmp/demo
+hdfs put ./data.csv /tmp/demo/data.csv
+hdfs cat /tmp/demo/data.csv | head
+hdfs df -h
+```
+
+It picks up your Hadoop configuration automatically — see
+[Installing the command-line client](#installing-the-command-line-client) for
+the search order, tab completion and user configuration.
+
+### Library
+
+```bash
+go get github.com/colinmarc/hdfs/v2
+```
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+
+	hdfs "github.com/colinmarc/hdfs/v2"
+)
+
+func main() {
+	client, err := hdfs.New("namenode:8020")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	f, err := client.Open("/data/events.json")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.Println("file does not exist")
+			return
+		}
+		log.Fatal(err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Print(string(data))
+}
+```
+
+`FileReader` implements `io.Reader`, `io.ReaderAt`, `io.Seeker` and
+`io.Closer`; `FileWriter` is buffered, and calling `Close` is mandatory.
+
+## Features at a glance
+
+| Capability | Library | `hdfs` CLI |
+| ---------- | :-----: | :--------: |
+| Read, write, append | Yes | `get`, `put`, `appendToFile` |
+| Buffered writes with `hflush`/`hsync` | Yes | — |
+| Kerberos (DIGEST-MD5) | Yes | Yes |
+| Delegation tokens with auto-renewal | Yes | Yes |
+| SASL integrity / AES-CTR privacy | Yes | Yes |
+| Snapshots | Yes | Yes |
+| POSIX ACLs | Yes | `getfacl`, `setfacl` |
+| Extended attributes (xattrs) | Yes | `getfattr`, `setfattr` |
+| Checksums, truncate, `setrep`, `statfs` | Yes | Yes |
+| Glob expansion, bash completion | — | Yes |
+
+## Writing and syncing data
 
 `FileWriter` is buffered; call `Close` once, after all data has been written.
 Two methods provide the Java client's `hflush` and `hsync` semantics:
@@ -58,13 +183,30 @@ w.Write([]byte("checkpoint 1\n"))
 w.Sync() // new readers can see the checkpoint, even before Close
 ```
 
-The `hdfs` Binary
------------------
+## Performance
 
-Along with the library, this repo contains a commandline client for HDFS. Like
-the library, its primary aim is to be idiomatic, by enabling your favorite unix
-verbs:
+Since it doesn't have to wait for the JVM to start up, the CLI is a lot faster
+than `hadoop fs`:
 
+    $ time hadoop fs -ls / > /dev/null
+
+    real  0m2.218s
+    user  0m2.500s
+    sys 0m0.376s
+
+    $ time hdfs ls / > /dev/null
+
+    real  0m0.015s
+    user  0m0.004s
+    sys 0m0.004s
+
+Best of all, it comes with bash tab completion for paths on Unix-like systems.
+
+## The `hdfs` binary
+
+Along with the library, this repo contains a command-line client for HDFS.
+Like the library, its primary aim is to be idiomatic, by enabling your favorite
+unix verbs:
 
     $ hdfs --help
     Usage: hdfs COMMAND
@@ -136,25 +278,7 @@ time of a file; there is no ctime. As a result:
 When multiple time flags are combined, `-U` wins (no sorting), followed by
 `-c`, `-u`, and `-t`. Ties are broken by name, ascending.
 
-Since it doesn't have to wait for the JVM to start up, it's also a lot faster
-than `hadoop fs`:
-
-    $ time hadoop fs -ls / > /dev/null
-
-    real  0m2.218s
-    user  0m2.500s
-    sys 0m0.376s
-
-    $ time hdfs ls / > /dev/null
-
-    real  0m0.015s
-    user  0m0.004s
-    sys 0m0.004s
-
-Best of all, it comes with bash tab completion for paths on Unix-like systems.
-
-Installing the commandline client
----------------------------------
+## Installing the command-line client
 
 Grab the archive for your platform from the
 [releases page](https://github.com/wgzhao/hdfs/releases) (`.tar.gz` for
@@ -193,8 +317,7 @@ This applies both to the commandline client and to the library's `hdfs.New`,
 mirroring the behavior of the official Java client under simple
 authentication.
 
-Supported platforms
--------------------
+## Supported platforms
 
 The library and command-line client are pure Go and require no cgo. Supported
 targets:
@@ -208,10 +331,9 @@ targets:
 Release archives are published for all of these targets (`.tar.gz` for Linux
 and macOS, `.zip` for Windows), including native Apple Silicon builds.
 
-Building from source
---------------------
+## Building from source
 
-Go 1.25 or newer is required.
+Go 1.25 or newer is required (`go.mod`); see the [Go installation guide][2].
 
     $ git clone https://github.com/wgzhao/hdfs.git
     $ cd hdfs
@@ -233,8 +355,7 @@ And for 64-bit Windows:
 The `Makefile` and shell scripts are Unix-oriented; on Windows, invoke
 `go build` and `go test` directly.
 
-Using the commandline client with Kerberos authentication
----------------------------------------------------------
+## Using the command-line client with Kerberos authentication
 
 Like `hadoop fs`, the commandline client expects a `ccache` file in the default
 location: `/tmp/krb5cc_<uid>`. That means it should 'just work' to use `kinit`:
@@ -257,8 +378,7 @@ Kerberos installation uses different locations, for example:
 macOS may keep Kerberos credentials in an in-memory `API:` cache by default;
 point `KRB5CCNAME` at a `FILE:` ccache in that case.
 
-Using the commandline client with a delegation token
-----------------------------------------------------
+## Using the command-line client with a delegation token
 
 On kerberized clusters where repeated `kinit` round-trips are impractical
 (for example, inside long-running jobs or CI), you can authenticate with an
@@ -291,8 +411,7 @@ directly, or create/renew/cancel tokens programmatically with
         Token:     token,
     })
 
-Development and testing
------------------------
+## Development and testing
 
     $ make            # build the ./hdfs binary
     $ make test       # build, run the Go tests, then the bats CLI tests
@@ -306,17 +425,25 @@ without a cluster:
 
     $ go test ./hadoopconf ./internal/...
 
-Compatibility
--------------
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full development workflow.
+
+## Compatibility
 
 This library uses "Version 9" of the HDFS protocol, which means it should work
 with hadoop distributions based on 2.2.x and above, as well as 3.x.
 
-Acknowledgements
-----------------
+## Contributing
+
+Bug reports, feature requests and pull requests are welcome. If you are
+reporting a bug, please include your Hadoop version, how the client was
+configured (simple auth, Kerberos, or delegation token), and the error
+message. See [CONTRIBUTING.md](CONTRIBUTING.md) for build and test
+instructions.
+
+## Acknowledgements
 
 This library is heavily indebted to [snakebite][3].
 
-[1]: https://godoc.org/github.com/colinmarc/hdfs
+[1]: https://pkg.go.dev/github.com/colinmarc/hdfs/v2
 [2]: https://golang.org/doc/install
 [3]: https://github.com/spotify/snakebite

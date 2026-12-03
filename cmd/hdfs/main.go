@@ -45,9 +45,9 @@ Valid commands:
   get SOURCE... DEST
   getmerge [-n] SOURCE DEST
   copyToLocal SOURCE... DEST
-  put SOURCE... DEST
-  copyFromLocal SOURCE... DEST
-  moveFromLocal SOURCE... DEST
+  put [-f] SOURCE... DEST
+  copyFromLocal [-f] SOURCE... DEST
+  moveFromLocal [-f] SOURCE... DEST
   moveToLocal SOURCE DEST
   appendToFile SOURCE... DEST
   cp [-fpd] SOURCE... DEST
@@ -131,6 +131,9 @@ Valid commands:
 	cpp    = cpOpts.Bool('p')
 	cpd    = cpOpts.Bool('d')
 
+	putOpts = getopt.New()
+	putf    = putOpts.Bool('f')
+
 	getfaclOpts = getopt.New()
 	getfaclR    = getfaclOpts.Bool('R')
 
@@ -171,6 +174,7 @@ func init() {
 	chgrpOpts.SetUsage(printHelp)
 	countOpts.SetUsage(printHelp)
 	cpOpts.SetUsage(printHelp)
+	putOpts.SetUsage(printHelp)
 	getfaclOpts.SetUsage(printHelp)
 	getfattrOpts.SetUsage(printHelp)
 	setfattrOpts.SetUsage(printHelp)
@@ -229,7 +233,8 @@ func main() {
 	case "appendToFile":
 		appendToFile(argv[1:])
 	case "copyFromLocal":
-		put(argv[1:])
+		putOpts.Parse(argv)
+		put(putOpts.Args(), *putf)
 	case "copyToLocal":
 		get(argv[1:])
 	case "head", "tail":
@@ -246,9 +251,11 @@ func main() {
 		getmergeOpts.Parse(argv)
 		getmerge(getmergeOpts.Args(), *getmergen)
 	case "put":
-		put(argv[1:])
+		putOpts.Parse(argv)
+		put(putOpts.Args(), *putf)
 	case "moveFromLocal":
-		moveFromLocal(argv[1:])
+		putOpts.Parse(argv)
+		moveFromLocal(putOpts.Args(), *putf)
 	case "moveToLocal":
 		moveToLocal(argv[1:])
 	case "cp":

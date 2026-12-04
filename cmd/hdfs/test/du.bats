@@ -10,31 +10,31 @@ setup() {
 }
 
 @test "du file matches hadoop fs" {
-  run bash -c "$HDFS du /_test/foo.txt | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HDFS du /_test/foo.txt | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   ours="$output"
 
-  run bash -c "$HADOOP_FS -du /_test/foo.txt | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HADOOP_FS -du /_test/foo.txt | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   assert_equal "$output" "$ours"
 }
 
 @test "du dir matches hadoop fs (one level deep)" {
-  run bash -c "$HDFS du /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HDFS du /_test_cmd/du/dir1 | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   ours="$output"
 
-  run bash -c "$HADOOP_FS -du /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HADOOP_FS -du /_test_cmd/du/dir1 | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   assert_equal "$output" "$ours"
 }
 
 @test "du summary matches hadoop fs" {
-  run bash -c "$HDFS du -s /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HDFS du -s /_test_cmd/du/dir1 | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   ours="$output"
 
-  run bash -c "$HADOOP_FS -du -s /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HADOOP_FS -du -s /_test_cmd/du/dir1 | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   assert_equal "$output" "$ours"
 }
@@ -53,11 +53,11 @@ setup() {
 }
 
 @test "du -x excludes snapshot data" {
-  run bash -c "$HDFS du -x /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HDFS du -x /_test_cmd/du/dir1 | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   ours="$output"
 
-  run bash -c "$HADOOP_FS -du -x /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  run bash -c "$HADOOP_FS -du -x /_test_cmd/du/dir1 | awk '{ print \$1, \$2, \$3 }'"
   assert_success
   assert_equal "$output" "$ours"
 }

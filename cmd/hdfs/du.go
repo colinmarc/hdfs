@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"text/tabwriter"
@@ -10,9 +9,9 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func du(args []string, summarize, humanReadable bool) {
+func du(args []string, summarize, humanReadable, verbose, excludeSnapshots bool) {
 	if len(args) == 0 {
-		fatalWithUsage()
+		args = []string{"."}
 	}
 
 	expanded, client, err := getClientAndExpandedPaths(args)
@@ -23,6 +22,10 @@ func du(args []string, summarize, humanReadable bool) {
 	tw := tabwriter.NewWriter(os.Stdout, 8, 8, 0, ' ', 0)
 	defer tw.Flush()
 
+	if verbose {
+		fmt.Fprintln(tw, "SIZE \tDISK_SPACE_CONSUMED_WITH_ALL_REPLICAS \tFULL_PATH_NAME")
+	}
+
 	for _, p := range expanded {
 		info, err := client.Stat(p)
 		if err != nil {
@@ -31,71 +34,52 @@ func du(args []string, summarize, humanReadable bool) {
 			continue
 		}
 
-		var size int64
-		if info.IsDir() {
-			if summarize {
-				cs, err := client.GetContentSummary(p)
-				if err != nil {
-					fmt.Fprintln(os.Stderr, err)
-					status = 1
-					continue
-				}
-
-				size = cs.Size()
-			} else {
-				size = duDir(client, tw, p, humanReadable)
-			}
-		} else {
-			size = info.Size()
-		}
-
-		printSize(tw, size, p, humanReadable)
-	}
-}
-
-func duDir(client *hdfs.Client, tw *tabwriter.Writer, dir string, humanReadable bool) int64 {
-	dirReader, err := client.Open(dir)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 0
-	}
-
-	var partial []os.FileInfo
-	var dirSize int64
-	for ; err != io.EOF; partial, err = dirReader.Readdir(100) {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return dirSize
-		}
-
-		for _, child := range partial {
-			childPath := path.Join(dir, child.Name())
-			info, err := client.Stat(childPath)
+		// Hadoop's du only expands one level of a directory unless -s is
+		// given. Each row is the child's full recursive size.
+		if !summarize && info.IsDir() {
+			children, err := client.ReadDir(p)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				return 0
+				status = 1
+				continue
 			}
 
-			var size int64
-			if info.IsDir() {
-				size = duDir(client, tw, childPath, humanReadable)
-			} else {
-				size = info.Size()
+			for _, child := range children {
+				printDUSummary(tw, client, path.Join(p, child.Name()), humanReadable, excludeSnapshots)
 			}
 
-			printSize(tw, size, childPath, humanReadable)
-			dirSize += size
+			continue
 		}
-	}
 
-	return dirSize
+		printDUSummary(tw, client, p, humanReadable, excludeSnapshots)
+	}
 }
 
-func printSize(tw *tabwriter.Writer, size int64, name string, humanReadable bool) {
-	if humanReadable {
-		formattedSize := formatBytes(uint64(size))
-		fmt.Fprintf(tw, "%s \t%s\n", formattedSize, name)
-	} else {
-		fmt.Fprintf(tw, "%d \t%s\n", size, name)
+func printDUSummary(tw *tabwriter.Writer, client *hdfs.Client, p string, humanReadable, excludeSnapshots bool) {
+	summary, err := client.GetContentSummary(p)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		status = 1
+		return
 	}
+
+	length := summary.Size()
+	spaceConsumed := summary.SizeAfterReplication()
+	if excludeSnapshots {
+		length -= summary.SnapshotLength()
+		spaceConsumed -= summary.SnapshotSpaceConsumed()
+	}
+
+	fmt.Fprintf(tw, "%s \t%s \t%s\n",
+		formatDUSize(length, humanReadable),
+		formatDUSize(spaceConsumed, humanReadable),
+		p)
+}
+
+func formatDUSize(size int64, humanReadable bool) string {
+	if humanReadable {
+		return formatBytes(uint64(size))
+	}
+
+	return fmt.Sprintf("%d", size)
 }

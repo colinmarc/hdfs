@@ -4,12 +4,12 @@ import (
 	"os"
 )
 
-func moveFromLocal(args []string, force bool) {
+func moveFromLocal(args []string, opts putOptions) {
 	if len(args) < 2 {
 		fatalWithUsage()
 	}
 
-	put(args, force)
+	put(args, opts)
 
 	for _, source := range args[:len(args)-1] {
 		if source == "-" {

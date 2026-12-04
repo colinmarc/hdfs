@@ -12,7 +12,7 @@ import (
 
 const tailSearchSize int64 = 16384
 
-func cat(paths []string) {
+func cat(paths []string, ignoreCrc bool) {
 	expanded, client, err := getClientAndExpandedPaths(paths)
 	if err != nil {
 		fatal(err)
@@ -20,7 +20,9 @@ func cat(paths []string) {
 
 	readers := make([]io.Reader, 0, len(expanded))
 	for _, p := range expanded {
-		file, err := client.Open(p)
+		file, err := client.OpenWithOptions(p, hdfs.FileReaderOptions{
+			SkipChecksum: ignoreCrc,
+		})
 		if err != nil {
 			fatal(err)
 		} else if file.Stat().IsDir() {

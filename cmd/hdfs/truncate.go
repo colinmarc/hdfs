@@ -1,11 +1,16 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"strconv"
+	"time"
+
+	"github.com/colinmarc/hdfs/v2"
 )
 
-func truncate(args []string) {
-	if len(args) != 2 {
+func truncate(args []string, wait bool) {
+	if len(args) < 2 {
 		fatalWithUsage()
 	}
 
@@ -13,14 +18,42 @@ func truncate(args []string) {
 	if err != nil {
 		fatal(err)
 	}
+	if size < 0 {
+		fatal("truncate: length must not be negative")
+	}
 
-	client, err := getClient("")
+	expanded, client, err := getClientAndExpandedPaths(args[1:])
 	if err != nil {
 		fatal(err)
 	}
 
-	_, err = client.Truncate(args[1], size)
-	if err != nil {
-		fatal(err)
+	for _, p := range expanded {
+		done, err := client.Truncate(p, size)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			continue
+		}
+
+		if wait && !done {
+			waitForTruncate(client, p, size)
+		}
+	}
+}
+
+func waitForTruncate(client *hdfs.Client, name string, size int64) {
+	for {
+		info, err := client.Stat(name)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			return
+		}
+
+		if info.Size() == size {
+			return
+		}
+
+		time.Sleep(time.Second)
 	}
 }

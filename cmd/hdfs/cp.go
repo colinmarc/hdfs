@@ -11,7 +11,7 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func cp(args []string, force, preserve bool) {
+func cp(args []string, force bool, preserve preserveAttrs) {
 	if len(args) < 2 {
 		fatalWithUsage()
 	}
@@ -50,7 +50,7 @@ func cp(args []string, force, preserve bool) {
 	}
 }
 
-func copyPath(client *hdfs.Client, source, dest string, force, preserve bool) error {
+func copyPath(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs) error {
 	if source == dest {
 		return &os.PathError{"cp", source, errors.New("source and destination are the same")}
 	}
@@ -67,7 +67,7 @@ func copyPath(client *hdfs.Client, source, dest string, force, preserve bool) er
 	return copyFile(client, source, dest, force, preserve)
 }
 
-func copyFile(client *hdfs.Client, source, dest string, force, preserve bool) error {
+func copyFile(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs) error {
 	sourceInfo, err := client.Stat(source)
 	if err != nil {
 		return err
@@ -87,16 +87,12 @@ func copyFile(client *hdfs.Client, source, dest string, force, preserve bool) er
 		return err
 	}
 
-	var writer *hdfs.FileWriter
-	if preserve {
-		if hfi, ok := sourceInfo.(*hdfs.FileInfo); ok {
-			writer, err = client.CreateFile(dest, hfi.Replication(), hfi.BlockSize(), hdfsPermissions(sourceInfo.Mode()))
-		} else {
-			writer, err = client.Create(dest)
-		}
-	} else {
-		writer, err = client.Create(dest)
+	perm := os.FileMode(0)
+	if preserve.permissions || preserve.acl {
+		perm = hdfsPermissions(sourceInfo.Mode())
 	}
+
+	writer, err := client.CreateWithOptions(dest, hdfs.CreateOptions{Perm: perm})
 	if err != nil {
 		return err
 	}
@@ -117,19 +113,10 @@ func copyFile(client *hdfs.Client, source, dest string, force, preserve bool) er
 		return err
 	}
 
-	if preserve {
-		if hfi, ok := sourceInfo.(*hdfs.FileInfo); ok {
-			err = client.Chtimes(dest, hfi.AccessTime(), hfi.ModTime())
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return preserveFileAttributes(client, source, dest, preserve)
 }
 
-func copyDir(client *hdfs.Client, source, dest string, force, preserve bool) error {
+func copyDir(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs) error {
 	if dest == source || strings.HasPrefix(dest, source+"/") {
 		return &os.PathError{"cp", dest, errors.New("cannot copy a directory into itself")}
 	}
@@ -147,11 +134,17 @@ func copyDir(client *hdfs.Client, source, dest string, force, preserve bool) err
 		return err
 	}
 
-	err = client.MkdirAll(dest, hdfsPermissions(sourceInfo.Mode()))
+	topMode := os.FileMode(0755)
+	if preserve.permissions || preserve.acl {
+		topMode = hdfsPermissions(sourceInfo.Mode())
+	}
+
+	err = client.MkdirAll(dest, topMode)
 	if err != nil {
 		return err
 	}
 
+	var dirs []string
 	err = client.Walk(source, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -164,7 +157,15 @@ func copyDir(client *hdfs.Client, source, dest string, force, preserve bool) err
 		target := path.Join(dest, relative)
 
 		if info.IsDir() {
-			return client.MkdirAll(target, hdfsPermissions(info.Mode()))
+			mode := os.FileMode(0755)
+			if preserve.permissions || preserve.acl {
+				mode = hdfsPermissions(info.Mode())
+			}
+			if err := client.MkdirAll(target, mode); err != nil {
+				return err
+			}
+			dirs = append(dirs, p)
+			return nil
 		}
 
 		return copyFile(client, p, target, force, preserve)
@@ -173,28 +174,83 @@ func copyDir(client *hdfs.Client, source, dest string, force, preserve bool) err
 		return err
 	}
 
-	if preserve {
-		if hfi, ok := sourceInfo.(*hdfs.FileInfo); ok {
-			return client.Chtimes(dest, hfi.AccessTime(), hfi.ModTime())
+	// Apply directory attributes after their children: creating children
+	// changes the parent's modification time.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		src := dirs[i]
+		rel := strings.TrimPrefix(strings.TrimPrefix(src, source), "/")
+		if err := preserveFileAttributes(client, src, path.Join(dest, rel), preserve); err != nil {
+			return err
+		}
+	}
+
+	return preserveFileAttributes(client, source, dest, preserve)
+}
+
+func preserveFileAttributes(client *hdfs.Client, source, dest string, preserve preserveAttrs) error {
+	if !preserve.any() {
+		return nil
+	}
+
+	info, err := client.Stat(source)
+	if err != nil {
+		return err
+	}
+	hfi, ok := info.(*hdfs.FileInfo)
+	if !ok {
+		return nil
+	}
+
+	if preserve.timestamps {
+		atime := hfi.ModTime()
+		if !hfi.AccessTime().IsZero() {
+			atime = hfi.AccessTime()
+		}
+		if err := client.Chtimes(dest, atime, hfi.ModTime()); err != nil {
+			return err
+		}
+	}
+
+	if preserve.ownership {
+		destInfo, err := client.Stat(dest)
+		if err != nil {
+			return err
+		}
+		dhfi := destInfo.(*hdfs.FileInfo)
+		if dhfi.Owner() != hfi.Owner() || dhfi.OwnerGroup() != hfi.OwnerGroup() {
+			if err := client.Chown(dest, hfi.Owner(), hfi.OwnerGroup()); err != nil {
+				return err
+			}
+		}
+	}
+
+	if preserve.acl {
+		status, err := client.GetAclStatus(source)
+		if err != nil {
+			return err
+		}
+		if len(status.Entries) > 0 {
+			if err := client.SetAcl(dest, status.Entries); err != nil {
+				return err
+			}
+		}
+	}
+
+	if preserve.xattr {
+		attrs, err := client.ListXAttrs(source)
+		if err != nil {
+			return err
+		}
+		for key, value := range attrs {
+			// The raw.* namespace is only writable under /.reserved/raw.
+			if strings.HasPrefix(key, "raw.") {
+				continue
+			}
+			if err := client.SetXAttr(dest, key, value); err != nil {
+				return err
+			}
 		}
 	}
 
 	return nil
-}
-
-// hdfsPermissions converts an os.FileMode to the low permission bits used by
-// HDFS, including the setuid, setgid, and sticky bits.
-func hdfsPermissions(mode os.FileMode) os.FileMode {
-	permissions := mode.Perm()
-	if mode&os.ModeSetuid != 0 {
-		permissions |= 04000
-	}
-	if mode&os.ModeSetgid != 0 {
-		permissions |= 02000
-	}
-	if mode&os.ModeSticky != 0 {
-		permissions |= 01000
-	}
-
-	return permissions
 }

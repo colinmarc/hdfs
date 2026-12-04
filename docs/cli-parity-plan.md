@@ -1,5 +1,7 @@
 # CLI parity plan (Hadoop 3.5 `hadoop fs`)
 
+> Status: the P0 section is implemented. P1 and P2 are still open.
+
 This plan tracks the gap between the Go `hdfs` CLI and the Java
 `hadoop fs` shell for the features targeted at Hadoop 3.x. Hadoop 2.x
 compatibility is kept where it costs nothing; features that need 3.x

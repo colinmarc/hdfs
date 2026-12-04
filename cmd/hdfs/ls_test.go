@@ -79,7 +79,7 @@ func TestSortEntriesByNameByDefault(t *testing.T) {
 		},
 		nil)
 
-	assertNames(t, names(sortEntries(lsTimeName, false, entries...)), "a", "b", "c")
+	assertNames(t, names(sortEntries(lsOptions{timeMode: lsTimeName}, entries...)), "a", "b", "c")
 }
 
 func TestSortEntriesByModifiedTime(t *testing.T) {
@@ -92,7 +92,7 @@ func TestSortEntriesByModifiedTime(t *testing.T) {
 		},
 		nil)
 
-	assertNames(t, names(sortEntries(lsTimeModified, false, entries...)), "new", "mid", "old")
+	assertNames(t, names(sortEntries(lsOptions{timeMode: lsTimeModified}, entries...)), "new", "mid", "old")
 }
 
 func TestSortEntriesTieBreaksByName(t *testing.T) {
@@ -105,7 +105,7 @@ func TestSortEntriesTieBreaksByName(t *testing.T) {
 		},
 		nil)
 
-	assertNames(t, names(sortEntries(lsTimeModified, false, entries...)), "a", "b", "c")
+	assertNames(t, names(sortEntries(lsOptions{timeMode: lsTimeModified}, entries...)), "a", "b", "c")
 }
 
 func TestSortEntriesNoSortKeepsOrder(t *testing.T) {
@@ -118,7 +118,7 @@ func TestSortEntriesNoSortKeepsOrder(t *testing.T) {
 		{"middle", &fakeFileInfo{name: "middle", modTime: base.Add(-1 * time.Hour)}},
 	}
 
-	assertNames(t, names(sortEntries(lsTimeModified, true, entries...)), "oldest", "newest", "middle")
+	assertNames(t, names(sortEntries(lsOptions{timeMode: lsTimeModified, noSort: true}, entries...)), "oldest", "newest", "middle")
 }
 
 func TestSortEntriesByAccessTime(t *testing.T) {
@@ -133,7 +133,7 @@ func TestSortEntriesByAccessTime(t *testing.T) {
 			"b": base.Add(-1 * time.Hour),
 		})
 
-	assertNames(t, names(sortEntries(lsTimeAccess, false, entries...)), "b", "a")
+	assertNames(t, names(sortEntries(lsOptions{timeMode: lsTimeAccess}, entries...)), "b", "a")
 }
 
 // Access time tracking is commonly disabled on the namenode
@@ -151,7 +151,7 @@ func TestSortEntriesAccessTimeFallsBackToModTime(t *testing.T) {
 			"new": {},
 		})
 
-	assertNames(t, names(sortEntries(lsTimeAccess, false, entries...)), "new", "old")
+	assertNames(t, names(sortEntries(lsOptions{timeMode: lsTimeAccess}, entries...)), "new", "old")
 }
 
 // The HDFS protocol doesn't expose ctime, so -c behaves like -t.
@@ -164,5 +164,5 @@ func TestSortEntriesChangedTimeFallsBackToModTime(t *testing.T) {
 		},
 		nil)
 
-	assertNames(t, names(sortEntries(lsTimeChanged, false, entries...)), "new", "old")
+	assertNames(t, names(sortEntries(lsOptions{timeMode: lsTimeChanged}, entries...)), "new", "old")
 }

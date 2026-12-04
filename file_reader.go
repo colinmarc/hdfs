@@ -3,6 +3,7 @@ package hdfs
 import (
 	"crypto/cipher"
 	"crypto/md5"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -42,20 +43,31 @@ type FileReader struct {
 
 	closed bool
 
+	// skipChecksum disables CRC verification of the data read from datanodes,
+	// matching `hadoop fs -cat/-get -ignoreCrc`.
+	skipChecksum bool
+	// readTimeout is how long to wait for the next packet from a datanode
+	// before failing over to another replica. A zero value means no timeout.
+	readTimeout time.Duration
+
 	// encryption
 	enc *transparentEncryptionInfo
 }
 
-// A transparentEncryptionInfo is a key and iv to encrypt or decrypt file data
-type transparentEncryptionInfo struct {
-	key    []byte
-	iv     []byte
-	cipher cipher.Block
-	stream cipher.Stream
+// FileReaderOptions controls optional behavior of Client.OpenWithOptions.
+type FileReaderOptions struct {
+	// SkipChecksum disables CRC verification while reading. This matches the
+	// -ignoreCrc option of the Hadoop shell.
+	SkipChecksum bool
 }
 
 // Open returns an FileReader which can be used for reading.
 func (c *Client) Open(name string) (*FileReader, error) {
+	return c.OpenWithOptions(name, FileReaderOptions{})
+}
+
+// OpenWithOptions returns a FileReader with the given options.
+func (c *Client) OpenWithOptions(name string, opts FileReaderOptions) (*FileReader, error) {
 	info, err := c.getFileInfo(name)
 	if err != nil {
 		return nil, &os.PathError{"open", name, interpretException(err)}
@@ -64,6 +76,10 @@ func (c *Client) Open(name string) (*FileReader, error) {
 	status, ok := info.Sys().(*FileStatus)
 	if !ok {
 		return nil, &os.PathError{"open", name, errors.New("internal error: fail to access file status")}
+	}
+
+	if isErasureCodedStatus(status) {
+		return nil, &os.PathError{"open", name, ErrErasureCoded}
 	}
 
 	var enc *transparentEncryptionInfo
@@ -75,12 +91,22 @@ func (c *Client) Open(name string) (*FileReader, error) {
 	}
 
 	return &FileReader{
-		client: c,
-		name:   name,
-		info:   info,
-		closed: false,
-		enc:    enc,
+		client:       c,
+		name:         name,
+		info:         info,
+		closed:       false,
+		skipChecksum: opts.SkipChecksum,
+		readTimeout:  c.options.DatanodeReadTimeout,
+		enc:          enc,
 	}, nil
+}
+
+// A transparentEncryptionInfo is a key and iv to encrypt or decrypt file data
+type transparentEncryptionInfo struct {
+	key    []byte
+	iv     []byte
+	cipher cipher.Block
+	stream cipher.Stream
 }
 
 // Name returns the name of the file.
@@ -105,12 +131,36 @@ func (f *FileReader) SetDeadline(t time.Time) error {
 	return nil
 }
 
+// FileChecksum is HDFS's file-level checksum, in the same form the Java client
+// produces.
+type FileChecksum struct {
+	// Algorithm is the value of FileChecksum.getAlgorithmName(), for example
+	// "MD5-of-0MD5-of-512CRC32C".
+	Algorithm string
+	// Bytes is the serialized MD5MD5CRC32FileChecksum: a 4-byte bytesPerCRC,
+	// an 8-byte crcPerBlock, and the 16-byte MD5 digest.
+	Bytes []byte
+	// MD5 is the 16-byte digest alone.
+	MD5 []byte
+}
+
 // Checksum returns HDFS's internal "MD5MD5CRC32C" checksum for a given file.
 //
 // Internally to HDFS, it works by calculating the MD5 of all the CRCs (which
 // are stored alongside the data) for each block, and then calculating the MD5
 // of all of those.
 func (f *FileReader) Checksum() ([]byte, error) {
+	info, err := f.ChecksumInfo()
+	if err != nil {
+		return nil, err
+	}
+
+	return info.MD5, nil
+}
+
+// ChecksumInfo returns the file checksum together with the algorithm name and
+// the serialized checksum bytes used by `hadoop fs -checksum`.
+func (f *FileReader) ChecksumInfo() (*FileChecksum, error) {
 	if f.info.IsDir() {
 		return nil, &os.PathError{
 			"checksum",
@@ -135,6 +185,10 @@ func (f *FileReader) Checksum() ([]byte, error) {
 	totalLength := 0
 	checksum := md5.New()
 
+	var bytesPerCRC int
+	var crcPerBlock int64
+	crcType := hdfs.ChecksumTypeProto_CHECKSUM_CRC32
+	firstBlock := true
 	for _, block := range f.blocks {
 		d, err := f.client.wrapDatanodeDial(f.client.options.DatanodeDialFunc,
 			block.GetBlockToken())
@@ -153,20 +207,57 @@ func (f *FileReader) Checksum() ([]byte, error) {
 			return nil, err
 		}
 
-		blockChecksum, err := cr.ReadChecksum()
+		info, err := cr.ReadChecksumInfo()
 		if err != nil {
 			return nil, err
 		}
 
-		checksum.Write(blockChecksum)
-		totalLength += len(blockChecksum)
+		if firstBlock {
+			bytesPerCRC = info.BytesPerCRC
+			if info.HasCRCType {
+				crcType = info.CRCType
+			}
+			// Hadoop only records crcPerBlock for multi-block files.
+			if len(f.blocks) > 1 {
+				crcPerBlock = info.CRCPerBlock
+			}
+
+			firstBlock = false
+		} else if info.HasCRCType && info.CRCType != crcType {
+			return nil, &os.PathError{
+				"checksum",
+				f.name,
+				errors.New("file has mixed checksum types"),
+			}
+		}
+
+		checksum.Write(info.Checksum)
+		totalLength += len(info.Checksum)
 		if paddedLength < totalLength {
 			paddedLength *= 2
 		}
 	}
 
 	checksum.Write(make([]byte, paddedLength-totalLength))
-	return checksum.Sum(nil), nil
+	md5sum := checksum.Sum(nil)
+
+	// Hadoop serializes MD5MD5CRC32FileChecksum as bytesPerCRC (int),
+	// crcPerBlock (long), then the MD5 digest.
+	serialized := make([]byte, 4+8+len(md5sum))
+	binary.BigEndian.PutUint32(serialized[0:4], uint32(bytesPerCRC))
+	binary.BigEndian.PutUint64(serialized[4:12], uint64(crcPerBlock))
+	copy(serialized[12:], md5sum)
+
+	crcTypeName := "CRC32"
+	if crcType == hdfs.ChecksumTypeProto_CHECKSUM_CRC32C {
+		crcTypeName = "CRC32C"
+	}
+
+	return &FileChecksum{
+		Algorithm: fmt.Sprintf("MD5-of-%dMD5-of-%d%s", crcPerBlock, bytesPerCRC, crcTypeName),
+		Bytes:     serialized,
+		MD5:       md5sum,
+	}, nil
 }
 
 // Seek implements io.Seeker.
@@ -530,6 +621,10 @@ func (f *FileReader) getBlocks() error {
 		return err
 	}
 
+	if resp.GetLocations().GetEcPolicy() != nil {
+		return &os.PathError{"open", f.name, ErrErasureCoded}
+	}
+
 	f.blocks = resp.GetLocations().GetBlocks()
 	f.underConstruction = resp.GetLocations().GetUnderConstruction()
 
@@ -582,6 +677,8 @@ func (f *FileReader) getNewBlockReader() error {
 				Offset:              int64(off - start),
 				UseDatanodeHostname: f.client.options.UseDatanodeHostname,
 				DialFunc:            dialFunc,
+				SkipChecksum:        f.skipChecksum,
+				ReadTimeout:         f.readTimeout,
 			}
 
 			return f.SetDeadline(f.deadline)

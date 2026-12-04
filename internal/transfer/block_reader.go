@@ -31,6 +31,13 @@ type BlockReader struct {
 	// DialFunc is used to connect to the datanodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	// SkipChecksum disables CRC verification of the data received from the
+	// datanode. The checksum bytes are still consumed off the wire.
+	SkipChecksum bool
+	// ReadTimeout is the maximum time to wait for the next chunk of data from
+	// a datanode. A zero value means no timeout. It applies per read, not to
+	// the whole transfer.
+	ReadTimeout time.Duration
 
 	datanodes *datanodeFailover
 	stream    *blockReadStream
@@ -209,9 +216,15 @@ func (br *BlockReader) connectNext() error {
 		return fmt.Errorf("unsupported checksum type: %d", checksumType)
 	}
 
+	if br.SkipChecksum {
+		checksumTab = nil
+	}
+
 	chunkOffset := int64(readInfo.GetChunkOffset())
 	chunkSize := int(checksumInfo.GetBytesPerChecksum())
-	stream := newBlockReadStream(conn, chunkSize, checksumTab, checksumSize)
+	stream := newBlockReadStream(
+		newDeadlineReader(conn, br.ReadTimeout, &br.deadline),
+		chunkSize, checksumTab, checksumSize)
 
 	// The read will start aligned to a chunk boundary, so we need to skip
 	// forward to the requested offset.
@@ -236,6 +249,36 @@ func (br *BlockReader) connectNext() error {
 	}
 
 	return nil
+}
+
+// deadlineReader refreshes the read deadline before every read, implementing
+// an idle timeout. The absolute deadline set through BlockReader.SetDeadline
+// still takes precedence when it is earlier.
+type deadlineReader struct {
+	conn     net.Conn
+	timeout  time.Duration
+	deadline *time.Time
+}
+
+func newDeadlineReader(conn net.Conn, timeout time.Duration, deadline *time.Time) io.Reader {
+	if timeout <= 0 {
+		return conn
+	}
+
+	return &deadlineReader{conn: conn, timeout: timeout, deadline: deadline}
+}
+
+func (r *deadlineReader) Read(p []byte) (int, error) {
+	deadline := time.Now().Add(r.timeout)
+	if r.deadline != nil && !r.deadline.IsZero() && r.deadline.Before(deadline) {
+		deadline = *r.deadline
+	}
+
+	if err := r.conn.SetReadDeadline(deadline); err != nil {
+		return 0, err
+	}
+
+	return r.conn.Read(p)
 }
 
 // A read request to a datanode:

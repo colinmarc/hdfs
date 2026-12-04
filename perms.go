@@ -49,10 +49,26 @@ func (c *Client) Chown(name string, user, group string) error {
 
 // Chtimes changes the access and modification times of the named file.
 func (c *Client) Chtimes(name string, atime time.Time, mtime time.Time) error {
+	return c.ChtimesPartial(name, &atime, &mtime)
+}
+
+// ChtimesPartial changes only the times that are non-nil, leaving the others
+// unchanged. It matches the behavior of `hadoop fs -touch -a` and `-touch -m`.
+func (c *Client) ChtimesPartial(name string, atime, mtime *time.Time) error {
+	// HDFS uses -1 (the maximum uint64) to mean "leave this timestamp alone".
+	atimeMillis := ^uint64(0)
+	mtimeMillis := ^uint64(0)
+	if atime != nil {
+		atimeMillis = uint64(atime.UnixMilli())
+	}
+	if mtime != nil {
+		mtimeMillis = uint64(mtime.UnixMilli())
+	}
+
 	req := &hdfs.SetTimesRequestProto{
 		Src:   proto.String(name),
-		Mtime: proto.Uint64(uint64(mtime.Unix()) * 1000),
-		Atime: proto.Uint64(uint64(atime.Unix()) * 1000),
+		Mtime: proto.Uint64(mtimeMillis),
+		Atime: proto.Uint64(atimeMillis),
 	}
 	resp := &hdfs.SetTimesResponseProto{}
 

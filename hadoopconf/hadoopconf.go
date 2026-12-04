@@ -89,26 +89,45 @@ func Load(path string) (HadoopConf, error) {
 	var conf HadoopConf
 
 	for _, file := range confFiles {
-		pList := propertyList{}
-		f, err := ioutil.ReadFile(filepath.Join(path, file))
-		if os.IsNotExist(err) {
-			continue
-		} else if err != nil {
-			return conf, err
-		}
-
-		err = xml.Unmarshal(f, &pList)
+		fileConf, err := LoadFile(filepath.Join(path, file))
 		if err != nil {
-			return conf, fmt.Errorf("%s: %s", path, err)
+			return conf, err
+		} else if fileConf == nil {
+			continue
 		}
 
 		if conf == nil {
 			conf = make(HadoopConf)
 		}
 
-		for _, prop := range pList.Property {
-			conf[prop.Name] = prop.Value
+		for name, value := range fileConf {
+			conf[name] = value
 		}
+	}
+
+	return conf, nil
+}
+
+// LoadFile reads a single Hadoop XML configuration file (for example the
+// file passed to Hadoop's -conf option) and returns its properties.
+//
+// If the file does not exist, LoadFile returns a nil map and a nil error.
+func LoadFile(path string) (HadoopConf, error) {
+	data, err := ioutil.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+
+	pList := propertyList{}
+	if err := xml.Unmarshal(data, &pList); err != nil {
+		return nil, fmt.Errorf("%s: %s", path, err)
+	}
+
+	conf := make(HadoopConf, len(pList.Property))
+	for _, prop := range pList.Property {
+		conf[prop.Name] = prop.Value
 	}
 
 	return conf, nil

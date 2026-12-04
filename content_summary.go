@@ -77,3 +77,35 @@ func (cs *ContentSummary) NameQuota() int {
 func (cs *ContentSummary) SpaceQuota() int64 {
 	return int64(cs.contentSummary.GetSpaceQuota())
 }
+
+// SnapshotLength returns the portion of Size that comes from snapshots.
+func (cs *ContentSummary) SnapshotLength() int64 {
+	return int64(cs.contentSummary.GetSnapshotLength())
+}
+
+// SnapshotFileCount returns the portion of FileCount that comes from snapshots.
+func (cs *ContentSummary) SnapshotFileCount() int {
+	return int(cs.contentSummary.GetSnapshotFileCount())
+}
+
+// SnapshotDirectoryCount returns the portion of DirectoryCount that comes from
+// snapshots.
+func (cs *ContentSummary) SnapshotDirectoryCount() int {
+	return int(cs.contentSummary.GetSnapshotDirectoryCount())
+}
+
+// SnapshotSpaceConsumed returns the portion of SizeAfterReplication that comes
+// from snapshots.
+func (cs *ContentSummary) SnapshotSpaceConsumed() int64 {
+	return int64(cs.contentSummary.GetSnapshotSpaceConsumed())
+}
+
+// ErasureCodingPolicy returns the erasure coding policy applied to the path, or
+// "Replicated" when the path uses replication.
+func (cs *ContentSummary) ErasureCodingPolicy() string {
+	if policy := cs.contentSummary.GetErasureCodingPolicy(); policy != "" {
+		return policy
+	}
+
+	return "Replicated"
+}

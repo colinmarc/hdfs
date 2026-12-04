@@ -1,9 +1,16 @@
 package hdfs
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
+
+// ErrErasureCoded is returned when an operation needs to read or write file
+// data in an erasure-coded (EC) directory. The client does not implement the
+// striped read or write paths yet; metadata operations on EC files work
+// normally. Callers can test for this with errors.Is.
+var ErrErasureCoded = errors.New("erasure-coded files are not supported")
 
 const (
 	fileNotFoundException        = "java.io.FileNotFoundException"

@@ -22,6 +22,9 @@ type ChecksumReader struct {
 	UseDatanodeHostname bool
 	// DialFunc is used to connect to the datanodes. If nil, then (&net.Dialer{}).DialContext is used
 	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	// ReadTimeout is the maximum time to wait for the datanode response. A
+	// zero value means no timeout.
+	ReadTimeout time.Duration
 
 	deadline  time.Time
 	datanodes *datanodeFailover
@@ -121,7 +124,8 @@ func (cr *ChecksumReader) readChecksum(address string) (*BlockChecksum, error) {
 		return nil, err
 	}
 
-	resp, err := cr.readBlockChecksumResponse(conn)
+	resp, err := cr.readBlockChecksumResponse(
+		newDeadlineReader(conn, cr.ReadTimeout, &cr.deadline))
 	if err != nil {
 		return nil, err
 	}

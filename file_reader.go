@@ -200,6 +200,7 @@ func (f *FileReader) ChecksumInfo() (*FileChecksum, error) {
 			Block:               block,
 			UseDatanodeHostname: f.client.options.UseDatanodeHostname,
 			DialFunc:            d,
+			ReadTimeout:         f.readTimeout,
 		}
 
 		err = cr.SetDeadline(f.deadline)

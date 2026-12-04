@@ -381,12 +381,15 @@ func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, opts lsOptio
 	modtime := entryTime(lsEntry{name: name, info: fi}, opts.timeMode)
 	date := modtime.Format("2006-01-02 15:04")
 
+	// The tab writer is configured with zero padding, so each cell carries a
+	// trailing space. Without it, an empty group column (or the size column
+	// running into the date) would concatenate fields.
 	if opts.showECPolicy {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s \t%s \t%s \t%s \t%s \t%s \t%s \t%s\n",
 			mode, replication, owner, group, fi.ErasureCodingPolicy(), size, date,
 			displayName(name, opts))
 	} else {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s \t%s \t%s \t%s \t%s \t%s \t%s\n",
 			mode, replication, owner, group, size, date, displayName(name, opts))
 	}
 }

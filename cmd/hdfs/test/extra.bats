@@ -282,6 +282,7 @@ OUT
   run $HDFS copyFromLocal "$BATS_TMPDIR/copy-from-local" $TEST_DIR/copied-local
   assert_success
 
+  rm -f "$BATS_TMPDIR/copied-back"
   run $HDFS copyToLocal $TEST_DIR/copied-local "$BATS_TMPDIR/copied-back"
   assert_success
 
@@ -301,13 +302,13 @@ OUT
 @test "usage" {
   run $HDFS usage cp
   assert_success
-  assert_output "cp [-fpd] SOURCE... DEST"
+  assert_output "cp [-f] [-p[topax]] [-d] SOURCE... DEST"
 }
 
 @test "usage put" {
   run $HDFS usage put
   assert_success
-  assert_output "put [-f] SOURCE... DEST"
+  assert_output "put [-f] [-p] [-d] [-l] SOURCE... DEST"
 }
 
 teardown() {

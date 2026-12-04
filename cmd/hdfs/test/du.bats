@@ -9,38 +9,57 @@ setup() {
   $HADOOP_FS -cp hdfs://$HADOOP_NAMENODE/_test/foo.txt hdfs://$HADOOP_NAMENODE/_test_cmd/du/dir1/foo1.txt
 }
 
-@test "du" {
-  run $HDFS du /_test/foo.txt
+@test "du file matches hadoop fs" {
+  run bash -c "$HDFS du /_test/foo.txt | awk '{ print $1, $2, $3 }'"
   assert_success
-  assert_output <<OUT
-4       /_test/foo.txt
-OUT
+  ours="$output"
+
+  run bash -c "$HADOOP_FS -du /_test/foo.txt | awk '{ print $1, $2, $3 }'"
+  assert_success
+  assert_equal "$output" "$ours"
 }
 
-@test "du human readable" {
+@test "du dir matches hadoop fs (one level deep)" {
+  run bash -c "$HDFS du /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  assert_success
+  ours="$output"
+
+  run bash -c "$HADOOP_FS -du /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  assert_success
+  assert_equal "$output" "$ours"
+}
+
+@test "du summary matches hadoop fs" {
+  run bash -c "$HDFS du -s /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  assert_success
+  ours="$output"
+
+  run bash -c "$HADOOP_FS -du -s /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  assert_success
+  assert_equal "$output" "$ours"
+}
+
+@test "du -h shows human readable columns" {
   run $HDFS du -h /_test/foo.txt
   assert_success
-  assert_output <<OUT
-4B      /_test/foo.txt
-OUT
+  # 4 bytes of data, followed by the replicated size, followed by the path.
+  assert_match "^4B +[0-9.]+[BKMGT]? +/_test/foo.txt$" "$output"
 }
 
-
-@test "du dir" {
-  run $HDFS du /_test_cmd/du/dir1
+@test "du -v shows a header line" {
+  run $HDFS du -v /_test/foo.txt
   assert_success
-  assert_output <<OUT
-4       /_test_cmd/du/dir1/foo1.txt
-4       /_test_cmd/du/dir1
-OUT
+  assert_match "^SIZE +DISK_SPACE_CONSUMED_WITH_ALL_REPLICAS +FULL_PATH_NAME" "$output"
 }
 
-@test "du summary" {
-  run $HDFS du -s /_test_cmd/du/dir1
+@test "du -x excludes snapshot data" {
+  run bash -c "$HDFS du -x /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
   assert_success
-  assert_output <<OUT
-4       /_test_cmd/du/dir1
-OUT
+  ours="$output"
+
+  run bash -c "$HADOOP_FS -du -x /_test_cmd/du/dir1 | awk '{ print $1, $2, $3 }'"
+  assert_success
+  assert_equal "$output" "$ours"
 }
 
 @test "du nonexistent" {

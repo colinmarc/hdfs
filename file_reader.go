@@ -622,7 +622,7 @@ func (f *FileReader) getBlocks() error {
 		return err
 	}
 
-	if resp.GetLocations().GetEcPolicy() != nil {
+	if !f.info.IsDir() && resp.GetLocations().GetEcPolicy() != nil {
 		return &os.PathError{"open", f.name, ErrErasureCoded}
 	}
 

@@ -166,6 +166,13 @@ func isErasureCodedStatus(status *FileStatus) bool {
 		return false
 	}
 
+	// Directories can carry an erasure coding policy for their future
+	// children, but their own data is not striped. Treating them as EC would
+	// make it impossible to list or traverse them.
+	if status.GetFileType() == hdfs.HdfsFileStatusProto_IS_DIR {
+		return false
+	}
+
 	if status.GetEcPolicy() != nil {
 		return true
 	}

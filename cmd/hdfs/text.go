@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"os"
+
+	"github.com/colinmarc/hdfs/v2"
 )
 
-func text(paths []string) {
+func text(paths []string, ignoreCrc bool) {
 	if len(paths) == 0 {
 		fatalWithUsage()
 	}
@@ -20,7 +22,9 @@ func text(paths []string) {
 	}
 
 	for _, p := range expanded {
-		file, err := client.Open(p)
+		file, err := client.OpenWithOptions(p, hdfs.FileReaderOptions{
+			SkipChecksum: ignoreCrc,
+		})
 		if err != nil {
 			fatal(err)
 		}

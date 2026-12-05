@@ -10,6 +10,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/colinmarc/hdfs/v2"
 )
@@ -31,7 +32,22 @@ const (
 	lsTimeChanged
 )
 
-func ls(paths []string, long, all, humanReadable, recursive bool, timeMode lsTimeMode, noSort bool) {
+type lsOptions struct {
+	long             bool
+	all              bool
+	humanReadable    bool
+	recursive        bool
+	timeMode         lsTimeMode
+	noSort           bool
+	pathOnly         bool
+	dirsAsFiles      bool
+	hideNonPrintable bool
+	sortSize         bool
+	reverse          bool
+	showECPolicy     bool
+}
+
+func ls(paths []string, opts lsOptions) {
 	paths, client, err := getClientAndExpandedPaths(paths)
 	if err != nil {
 		fatal(err)
@@ -40,6 +56,14 @@ func ls(paths []string, long, all, humanReadable, recursive bool, timeMode lsTim
 	if len(paths) == 0 {
 		paths = []string{userDir(client)}
 	}
+
+	// -e needs the long format; otherwise there is no column to put the
+	// policy in.
+	if opts.showECPolicy && !opts.pathOnly {
+		opts.long = true
+	}
+
+	recursive := opts.recursive && !opts.dirsAsFiles
 
 	files := make([]string, 0, len(paths))
 	fileInfos := make([]os.FileInfo, 0, len(paths))
@@ -51,7 +75,7 @@ func ls(paths []string, long, all, humanReadable, recursive bool, timeMode lsTim
 			fatal(err)
 		}
 
-		if fi.IsDir() {
+		if fi.IsDir() && !opts.dirsAsFiles {
 			dirs = append(dirs, p)
 		} else {
 			files = append(files, p)
@@ -59,25 +83,30 @@ func ls(paths []string, long, all, humanReadable, recursive bool, timeMode lsTim
 		}
 	}
 
+	if opts.pathOnly {
+		lsPaths(client, dirs, files, recursive, opts)
+		return
+	}
+
 	// The target is a directory; print its contents instead of the directory
 	// entry itself. Even recursive ls on a single directory still just prints the
 	// toplevel first, without a leading "/foo/bar:".
 	skipTopLevel := false
 	if len(files) == 0 && len(dirs) == 1 {
-		printDir(client, dirs[0], long, all, humanReadable, timeMode, noSort)
+		printDir(client, dirs[0], opts)
 		skipTopLevel = true
 	}
 
-	if long {
+	if opts.long {
 		tw := lsTabWriter()
-		for _, entry := range sortEntries(timeMode, noSort, makeEntries(files, fileInfos)...) {
-			printLong(tw, entry.name, entry.info, humanReadable, timeMode)
+		for _, entry := range sortEntries(opts, makeEntries(files, fileInfos)...) {
+			printLong(tw, entry.name, entry.info, opts)
 		}
 
 		tw.Flush()
 	} else {
-		for _, entry := range sortEntries(timeMode, noSort, makeEntries(files, fileInfos)...) {
-			fmt.Println(entry.name)
+		for _, entry := range sortEntries(opts, makeEntries(files, fileInfos)...) {
+			fmt.Println(displayName(entry.name, opts))
 		}
 	}
 
@@ -111,8 +140,49 @@ func ls(paths []string, long, all, humanReadable, recursive bool, timeMode lsTim
 			fmt.Println()
 		}
 
-		fmt.Printf("%s:\n", dir)
-		printDir(client, dir, long, all, humanReadable, timeMode, noSort)
+		fmt.Printf("%s:\n", displayName(dir, opts))
+		printDir(client, dir, opts)
+	}
+}
+
+// lsPaths implements -C: print fully qualified paths, without the long
+// format or directory headers.
+func lsPaths(client *hdfs.Client, dirs, files []string, recursive bool, opts lsOptions) {
+	for _, p := range files {
+		fmt.Println(displayName(p, opts))
+	}
+
+	for _, dir := range dirs {
+		if recursive {
+			client.Walk(dir, func(p string, info os.FileInfo, err error) error {
+				if err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					status = 1
+					return nil
+				}
+
+				// Hadoop prints the children of a command-line directory,
+				// not the directory argument itself.
+				if p == dir {
+					return nil
+				}
+
+				fmt.Println(displayName(p, opts))
+				return nil
+			})
+			continue
+		}
+
+		entries, err := readDirEntries(client, dir, false)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			continue
+		}
+
+		for _, entry := range entries {
+			fmt.Println(displayName(path.Join(dir, entry.name), opts))
+		}
 	}
 }
 
@@ -130,11 +200,11 @@ func makeEntries(names []string, infos []os.FileInfo) []lsEntry {
 	return entries
 }
 
-// sortEntries orders entries newest-first for the given time mode, like unix
-// ls -t. Entries with identical timestamps are sorted by name ascending.
+// sortEntries orders entries like the Hadoop ls command. Time sorting is
+// newest-first, size sorting is largest-first, and name sorting is ascending.
 // When noSort is set (ls -U), the directory order is preserved.
-func sortEntries(timeMode lsTimeMode, noSort bool, entries ...lsEntry) []lsEntry {
-	if noSort || len(entries) < 2 {
+func sortEntries(opts lsOptions, entries ...lsEntry) []lsEntry {
+	if opts.noSort || len(entries) < 2 {
 		return entries
 	}
 
@@ -143,7 +213,7 @@ func sortEntries(timeMode lsTimeMode, noSort bool, entries ...lsEntry) []lsEntry
 	// namenode may have access time tracking disabled, in which case all the
 	// timestamps will be zero; fall back to modification time as well.
 	accessTimeUnavailable := false
-	if timeMode == lsTimeAccess {
+	if opts.timeMode == lsTimeAccess {
 		accessTimeUnavailable = true
 		for _, entry := range entries {
 			if at, ok := accessTime(entry); ok && !at.IsZero() {
@@ -154,24 +224,50 @@ func sortEntries(timeMode lsTimeMode, noSort bool, entries ...lsEntry) []lsEntry
 	}
 
 	sort.SliceStable(entries, func(i, j int) bool {
-		if timeMode == lsTimeName {
-			return entries[i].name < entries[j].name
+		cmp := compareEntries(entries[i], entries[j], opts, accessTimeUnavailable)
+		if opts.reverse {
+			return cmp > 0
 		}
 
-		// Newest first, like unix ls -t.
-		ti, tj := entryTime(entries[i], timeMode), entryTime(entries[j], timeMode)
-		if accessTimeUnavailable || timeMode == lsTimeChanged {
-			ti, tj = entries[i].info.ModTime(), entries[j].info.ModTime()
-		}
-
-		if !ti.Equal(tj) {
-			return ti.After(tj)
-		}
-
-		return entries[i].name < entries[j].name
+		return cmp < 0
 	})
 
 	return entries
+}
+
+// compareEntries returns -1 when a sorts before b, 1 when it sorts after, and
+// 0 when they are equivalent.
+func compareEntries(a, b lsEntry, opts lsOptions, accessTimeUnavailable bool) int {
+	if opts.timeMode != lsTimeName {
+		ta, tb := entryTime(a, opts.timeMode), entryTime(b, opts.timeMode)
+		if accessTimeUnavailable || opts.timeMode == lsTimeChanged {
+			ta, tb = a.info.ModTime(), b.info.ModTime()
+		}
+
+		if !ta.Equal(tb) {
+			if ta.After(tb) {
+				return -1
+			}
+			return 1
+		}
+	} else if opts.sortSize {
+		sa, sb := a.info.Size(), b.info.Size()
+		if sa != sb {
+			if sa > sb {
+				return -1
+			}
+			return 1
+		}
+	}
+
+	switch {
+	case a.name < b.name:
+		return -1
+	case a.name > b.name:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func accessTime(entry lsEntry) (time.Time, bool) {
@@ -192,11 +288,12 @@ func entryTime(entry lsEntry, timeMode lsTimeMode) time.Time {
 	return entry.info.ModTime()
 }
 
-func printDir(client *hdfs.Client, dir string, long, all, humanReadable bool, timeMode lsTimeMode, noSort bool) {
+func readDirEntries(client *hdfs.Client, dir string, all bool) ([]lsEntry, error) {
 	dirReader, err := client.Open(dir)
 	if err != nil {
-		fatal(err)
+		return nil, err
 	}
+	defer dirReader.Close()
 
 	var entries []lsEntry
 	for partial := []os.FileInfo(nil); ; {
@@ -212,20 +309,20 @@ func printDir(client *hdfs.Client, dir string, long, all, humanReadable bool, ti
 		if err == io.EOF {
 			break
 		} else if err != nil {
-			fatal(err)
+			return nil, err
 		}
 	}
 
 	if all {
 		dirInfo, err := client.Stat(dir)
 		if err != nil {
-			fatal(err)
+			return nil, err
 		}
 
 		parentPath := path.Join(dir, "..")
 		parentInfo, err := client.Stat(parentPath)
 		if err != nil {
-			fatal(err)
+			return nil, err
 		}
 
 		entries = append(entries,
@@ -233,45 +330,91 @@ func printDir(client *hdfs.Client, dir string, long, all, humanReadable bool, ti
 			lsEntry{name: "..", info: parentInfo})
 	}
 
-	entries = sortEntries(timeMode, noSort, entries...)
+	return entries, nil
+}
+
+func printDir(client *hdfs.Client, dir string, opts lsOptions) {
+	entries, err := readDirEntries(client, dir, opts.all)
+	if err != nil {
+		fatal(err)
+	}
+
+	entries = sortEntries(opts, entries...)
 
 	var tw *tabwriter.Writer
-	if long {
+	if opts.long {
 		tw = lsTabWriter()
 		defer tw.Flush()
 	}
 
 	for _, entry := range entries {
-		if long {
-			printLong(tw, entry.name, entry.info, humanReadable, timeMode)
+		if opts.long {
+			printLong(tw, entry.name, entry.info, opts)
 		} else {
-			fmt.Println(entry.name)
+			fmt.Println(displayName(entry.name, opts))
 		}
 	}
 }
 
-func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, humanReadable bool, timeMode lsTimeMode) {
+func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, opts lsOptions) {
 	fi := info.(*hdfs.FileInfo)
-	// mode owner group size date(\w tab) time/year name
 	mode := fi.Mode().String()
+	if fi.HasAcl() {
+		mode += "+"
+	} else {
+		mode += " "
+	}
+
+	// Hadoop prints the replication factor for files and "-" for directories.
+	replication := "-"
+	if !fi.IsDir() {
+		replication = strconv.Itoa(fi.Replication())
+	}
+
 	owner := fi.Owner()
 	group := fi.OwnerGroup()
 	size := strconv.FormatInt(fi.Size(), 10)
-	if humanReadable {
+	if opts.humanReadable {
 		size = formatBytes(uint64(fi.Size()))
 	}
 
-	modtime := entryTime(lsEntry{name: name, info: fi}, timeMode)
-	date := modtime.Format("Jan _2")
-	var timeOrYear string
-	if modtime.Year() == time.Now().Year() {
-		timeOrYear = modtime.Format("15:04")
+	modtime := entryTime(lsEntry{name: name, info: fi}, opts.timeMode)
+	date := modtime.Format("2006-01-02 15:04")
+
+	// The tab writer is configured with zero padding, so each cell carries a
+	// trailing space. Without it, an empty group column (or the size column
+	// running into the date) would concatenate fields.
+	if opts.showECPolicy {
+		fmt.Fprintf(tw, "%s \t%s \t%s \t%s \t%s \t%s \t%s \t%s\n",
+			mode, replication, owner, group, fi.ErasureCodingPolicy(), size, date,
+			displayName(name, opts))
 	} else {
-		timeOrYear = modtime.Format("2006")
+		fmt.Fprintf(tw, "%s \t%s \t%s \t%s \t%s \t%s \t%s\n",
+			mode, replication, owner, group, size, date, displayName(name, opts))
+	}
+}
+
+func displayName(name string, opts lsOptions) string {
+	if !opts.hideNonPrintable {
+		return name
 	}
 
-	fmt.Fprintf(tw, "%s \t%s \t %s \t %s \t%s \t%s \t%s\n",
-		mode, owner, group, size, date, timeOrYear, name)
+	return printableString(name)
+}
+
+// printableString replaces non-printable characters with '?', like Hadoop's
+// ls -q option.
+func printableString(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+
+	return b.String()
 }
 
 func lsTabWriter() *tabwriter.Writer {

@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -105,6 +106,13 @@ type ClientOptions struct {
 	// DatanodeDialFunc is used to connect to the datanodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	DatanodeDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	// DatanodeReadTimeout is the maximum amount of time to wait for data from
+	// a datanode before failing over to another replica. A zero value means
+	// no timeout. The timeout is per read, so it does not limit the total
+	// time a large file can take to transfer, only the time the client is
+	// willing to wait for the next packet. It is set from
+	// dfs.client.socket-timeout when ClientOptionsFromConf is used.
+	DatanodeReadTimeout time.Duration
 	// KerberosClient is used to connect to kerberized HDFS clusters. If provided,
 	// the client will always mutually authenticate when connecting to the
 	// namenode(s).
@@ -221,6 +229,13 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 	} else {
 		// See the comment for this property above.
 		options.SkipSaslForPrivilegedDatanodePorts = true
+	}
+
+	// dfs.client.socket-timeout is in milliseconds in Hadoop's configuration.
+	if timeout := conf["dfs.client.socket-timeout"]; timeout != "" {
+		if millis, err := strconv.Atoi(timeout); err == nil && millis > 0 {
+			options.DatanodeReadTimeout = time.Duration(millis) * time.Millisecond
+		}
 	}
 
 	return options
@@ -385,6 +400,14 @@ func (c *Client) User() string {
 // with namenodes and datanodes.
 func (c *Client) Name() string {
 	return c.namenode.ClientName
+}
+
+// Namenodes returns the namenode addresses the client was configured with,
+// in the order it will try them. The returned slice is a copy.
+func (c *Client) Namenodes() []string {
+	addresses := make([]string, len(c.options.Addresses))
+	copy(addresses, c.options.Addresses)
+	return addresses
 }
 
 // ReadFile reads the file named by filename and returns the contents.

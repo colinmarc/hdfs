@@ -111,7 +111,72 @@ func (c *Client) CreateFile(name string, replication int, blockSize int64, perm 
 		uint32(hdfs.CreateFlagProto_CREATE))
 }
 
+// CreateOptions controls Client.CreateWithOptions.
+type CreateOptions struct {
+	// Overwrite truncates and replaces an existing file atomically.
+	Overwrite bool
+	// LazyPersist asks the datanodes to persist the file lazily and forces a
+	// replication factor of 1, like `hadoop fs -put -l`.
+	LazyPersist bool
+	// Replication is the desired replication factor. Zero means the
+	// namenode's default (or 1 when LazyPersist is set).
+	Replication int
+	// BlockSize is the desired block size. Zero means the namenode's default.
+	BlockSize int64
+	// Perm is the permission mode. Zero means 0644.
+	Perm os.FileMode
+}
+
+// CreateWithOptions opens a new file in HDFS with the given options. Close must
+// be called after all data has been written.
+func (c *Client) CreateWithOptions(name string, opts CreateOptions) (*FileWriter, error) {
+	if opts.Perm == 0 {
+		opts.Perm = 0644
+	}
+
+	defaults, err := c.fetchDefaults()
+	if err != nil {
+		return nil, err
+	}
+
+	if opts.Replication == 0 {
+		opts.Replication = int(defaults.GetReplication())
+	}
+	if opts.BlockSize == 0 {
+		opts.BlockSize = int64(defaults.GetBlockSize())
+	}
+
+	flag := uint32(hdfs.CreateFlagProto_CREATE)
+	storagePolicy := ""
+	if opts.Overwrite {
+		flag |= uint32(hdfs.CreateFlagProto_OVERWRITE)
+	} else {
+		// Match Create's behavior: report an existing file as os.ErrExist
+		// before asking the namenode to create it.
+		_, err := c.getFileInfo(name)
+		err = interpretException(err)
+		if err == nil {
+			return nil, &os.PathError{"create", name, os.ErrExist}
+		} else if !os.IsNotExist(err) {
+			return nil, &os.PathError{"create", name, err}
+		}
+	}
+
+	if opts.LazyPersist {
+		flag |= uint32(hdfs.CreateFlagProto_LAZY_PERSIST)
+		opts.Replication = 1
+		storagePolicy = "LAZY_PERSIST"
+	}
+
+	return c.createFileWithOptions(name, opts.Replication, opts.BlockSize,
+		opts.Perm, flag, storagePolicy)
+}
+
 func (c *Client) createFileWithFlag(name string, replication int, blockSize int64, perm os.FileMode, createFlag uint32) (*FileWriter, error) {
+	return c.createFileWithOptions(name, replication, blockSize, perm, createFlag, "")
+}
+
+func (c *Client) createFileWithOptions(name string, replication int, blockSize int64, perm os.FileMode, createFlag uint32, storagePolicy string) (*FileWriter, error) {
 	createReq := &hdfs.CreateRequestProto{
 		Src:                   proto.String(name),
 		Masked:                &hdfs.FsPermissionProto{Perm: proto.Uint32(uint32(perm))},
@@ -122,11 +187,20 @@ func (c *Client) createFileWithFlag(name string, replication int, blockSize int6
 		BlockSize:             proto.Uint64(uint64(blockSize)),
 		CryptoProtocolVersion: []hdfs.CryptoProtocolVersionProto{hdfs.CryptoProtocolVersionProto_ENCRYPTION_ZONES},
 	}
+	if storagePolicy != "" {
+		createReq.StoragePolicy = proto.String(storagePolicy)
+	}
+
 	createResp := &hdfs.CreateResponseProto{}
 
 	err := c.namenode.Execute("create", createReq, createResp)
 	if err != nil {
 		return nil, &os.PathError{"create", name, interpretCreateException(err)}
+	}
+
+	if isErasureCodedStatus(createResp.GetFs()) {
+		c.Remove(name)
+		return nil, &os.PathError{"create", name, ErrErasureCoded}
 	}
 
 	var enc *transparentEncryptionInfo
@@ -153,9 +227,13 @@ func (c *Client) createFileWithFlag(name string, replication int, blockSize int6
 // acknowledged asynchronously, it is very important that Close is called after
 // all data has been written.
 func (c *Client) Append(name string) (*FileWriter, error) {
-	_, err := c.getFileInfo(name)
+	info, err := c.getFileInfo(name)
 	if err != nil {
 		return nil, &os.PathError{"append", name, interpretException(err)}
+	}
+
+	if fi, ok := info.(*FileInfo); ok && fi.IsErasureCoded() {
+		return nil, &os.PathError{"append", name, ErrErasureCoded}
 	}
 
 	appendReq := &hdfs.AppendRequestProto{

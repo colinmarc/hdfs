@@ -145,6 +145,16 @@ func main() {
 `FileReader` implements `io.Reader`, `io.ReaderAt`, `io.Seeker` and
 `io.Closer`; `FileWriter` is buffered, and calling `Close` is mandatory.
 
+Recent additions for `hadoop fs` parity and stronger diagnostics include
+`Client.OpenWithOptions` (`SkipChecksum`), `Client.CreateWithOptions`
+(overwrite, lazy persist, permissions), `FileReader.ChecksumInfo` (the
+algorithm name and serialized checksum used by `hdfs checksum`),
+`Client.CheckAccess`, `Client.Concat`, `Client.ChtimesPartial`, and
+`Client.Namenodes`. `ClientOptions.DatanodeReadTimeout` bounds how long a read
+waits for the next datanode packet. Erasure-coded metadata is visible through
+`FileInfo.IsErasureCoded` and `FileInfo.ErasureCodingPolicy`; data I/O returns
+`ErrErasureCoded`.
+
 ## Features at a glance
 
 | Capability | Library | `hdfs` CLI |
@@ -159,6 +169,9 @@ func main() {
 | POSIX ACLs | Yes | `getfacl`, `setfacl` |
 | Extended attributes (xattrs) | Yes | `getfattr`, `setfattr` |
 | Checksums, truncate, `setrep`, `statfs` | Yes | Yes |
+| `hadoop fs` flags and output formats | — | Yes (`-D`, `du`, `count`, `ls -e`, ...) |
+| Erasure-coded files | metadata only | metadata only (fail fast on I/O) |
+| Trash (`-skipTrash` accepted) | — | not implemented yet |
 | Glob expansion, bash completion | — | Yes |
 
 ## Writing and syncing data
@@ -193,7 +206,12 @@ the file. Set `ClientOptions.DatanodeRecovery` to opt into best-effort
 recovery instead: the failed datanode is removed from the pipeline, the client
 reconnects to the remaining replicas with the recovery handshake, replays any
 unacknowledged packets, and continues writing — a subset of what the Java
-client does.
+client does. The `hdfs` CLI enables this recovery by default; set
+`HDFS_DATANODE_RECOVERY=0` to turn it off.
+
+The CLI also applies an idle read timeout to datanode traffic (60 seconds by
+default, or `dfs.client.socket-timeout` from the Hadoop configuration), so a
+stalled datanode fails over to another replica instead of hanging the command.
 
 ## Encryption zones
 
@@ -238,38 +256,47 @@ unix verbs:
     Usage: hdfs COMMAND
     The flags available are a subset of the POSIX ones, but should behave similarly.
 
+    Global options (accepted before or after the command):
+      -D<key>=<value>  Override a Hadoop configuration property
+      -fs <URI>        Override fs.defaultFS
+      -conf <FILE>     Load an additional Hadoop XML configuration file
+
     Valid commands:
-      ls [-lahRtuU] [FILE]...
-      rm [-rf] FILE...
+      ls [-CadhqRrStuUe] [FILE]...
+      rm [-Rrf] [-skipTrash] FILE...
       mv [-nT] SOURCE... DEST
       mkdir [-p] FILE...
-      touch [-c] FILE...
+      touch [-a] [-m] [-t TIMESTAMP] [-c] FILE...
       touchz FILE...
-      chmod [-R] OCTAL-MODE FILE...
+      chmod [-R] MODE FILE...
       chown [-R] OWNER[:GROUP] FILE...
       chgrp [-R] GROUP FILE...
-      cat SOURCE...
+      cat [-ignoreCrc] SOURCE...
       head [-n LINES | -c BYTES] SOURCE...
-      tail [-n LINES | -c BYTES] SOURCE...
-      test [-defsz] FILE...
-      du [-sh] FILE...
-      df [-h]
-      count [-qhvue] FILE...
+      tail [-f [-s MILLIS]] [-n LINES | -c BYTES] SOURCE...
+      test [-defrszw] FILE...
+      du [-svhx] FILE...
+      df [-h] [FILE]...
+      count [-qhvuexs] FILE...
       stat [FORMAT] FILE...
       find [FILE...] [-name PATTERN] [-iname PATTERN] [-print | -print0]
-      checksum FILE...
+      checksum [-v] FILE...
       text [-ignoreCrc] SOURCE...
-      get SOURCE... DEST
-      getmerge [-n] SOURCE DEST
-      copyToLocal SOURCE... DEST
-      put [-f] SOURCE... DEST
-      copyFromLocal [-f] SOURCE... DEST
-      moveFromLocal [-f] SOURCE... DEST
+      get [-f] [-p] [-ignoreCrc] SOURCE... DEST
+      getmerge [-nl] [-skip-empty-file] SOURCE... DEST
+      copyToLocal [-f] [-p] [-ignoreCrc] SOURCE... DEST
+      put [-f] [-p] [-d] [-l] SOURCE... DEST
+      copyFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
+      moveFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
       moveToLocal SOURCE DEST
       appendToFile SOURCE... DEST
-      cp [-fpd] SOURCE... DEST
+      cp [-f] [-p[topax]] [-d] SOURCE... DEST
       rmdir [--ignore-fail-on-non-empty] DIR...
-      truncate SIZE FILE
+      truncate [-w] SIZE FILE...
+      concat TARGET SOURCE...
+      lsr [FILE]...
+      rmr FILE...
+      dus FILE...
       setrep [-Rw] REPLICATION FILE...
       createSnapshot DIR [NAME]
       deleteSnapshot DIR NAME
@@ -280,6 +307,44 @@ unix verbs:
       getfattr [-R] {-n NAME | -d} [-e ENC] PATH...
       setfattr {-n NAME [-v VALUE] | -x NAME} PATH...
       usage [COMMAND...]
+
+#### Hadoop `fs` compatibility
+
+The command-line client follows `hadoop fs` where it can, including its
+generic configuration options:
+
+```bash
+hdfs -Ddfs.client.use.datanode.hostname=true ls /
+hdfs -fs hdfs://namenode:8020 ls /tmp
+hdfs -conf /path/to/extra-site.xml count /tmp
+```
+
+Notable flags and commands beyond the unix-style core:
+
+* `ls -C -d -q -S -r -e` — paths only, directories as plain files,
+  non-printable escaping, size sorting, reverse sorting, and erasure-coding
+  policy.
+* `du -v -x` — the Java client's three columns (logical size, space consumed
+  with replicas, path), a header line, and snapshot exclusion.
+* `count -x -s -e` — snapshot exclusion, snapshot counts, and the erasure
+  coding policy.
+* `get -f -p -ignoreCrc`, `put -p -d -l`, and `cp -p[topax]` — overwrite
+  control, attribute preservation, direct (no temp file) uploads, and lazy
+  persist.
+* `touch -a -m -t`, `truncate -w`, `test -r -w`, `tail -f`, `cat -ignoreCrc`,
+  `getmerge -nl -skip-empty-file`, `chmod` symbolic modes, and the `concat`,
+  `lsr`, `rmr`, and `dus` commands.
+* `rm -skipTrash` is accepted, but the trash subsystem itself is not
+  implemented yet: deletions are always permanent.
+
+`checksum` prints the same `<path>\t<algorithm>\t<hex>` form as
+`hadoop fs -checksum`, and `get` refuses to overwrite an existing local file
+unless `-f` is given (matching the Java client).
+
+Erasure-coded files are not supported for I/O yet. Metadata operations
+(`ls`, `stat`, `count`, `chmod`, `mv`, `rm`, snapshots, and so on) work, but
+opening, appending to, or creating a file under an erasure-coding policy
+fails fast with `hdfs.ErrErasureCoded` instead of returning corrupt data.
 
 #### Note on `ls` sorting flags
 

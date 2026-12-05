@@ -7,7 +7,17 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func count(paths []string, showQuota, humanReadable, verbose, showUsage, showEC bool) {
+type countOptions struct {
+	showQuota        bool
+	humanReadable    bool
+	verbose          bool
+	showUsage        bool
+	showECPolicy     bool
+	excludeSnapshots bool
+	showSnapshots    bool
+}
+
+func count(paths []string, opts countOptions) {
 	if len(paths) == 0 {
 		fatalWithUsage()
 	}
@@ -17,8 +27,11 @@ func count(paths []string, showQuota, humanReadable, verbose, showUsage, showEC 
 		fatal(err)
 	}
 
-	if verbose {
-		printCountHeader(showQuota, showUsage, showEC)
+	// Hadoop ignores -x when -q or -u is given.
+	excludeSnapshots := opts.excludeSnapshots && !opts.showQuota && !opts.showUsage
+
+	if opts.verbose {
+		printCountHeader(opts)
 	}
 
 	for _, p := range expanded {
@@ -32,7 +45,7 @@ func count(paths []string, showQuota, humanReadable, verbose, showUsage, showEC 
 		nameQuota, remainingNameQuota := quotaValues(summary)
 		spaceQuota, remainingSpaceQuota := spaceQuotaValues(summary)
 
-		if humanReadable {
+		if opts.humanReadable {
 			if nameQuota != "none" {
 				nameQuota = formatCountSize(parseCountSize(nameQuota))
 			}
@@ -47,65 +60,100 @@ func count(paths []string, showQuota, humanReadable, verbose, showUsage, showEC 
 			}
 		}
 
-		contentSize := formatCountNumber(summary.Size(), humanReadable)
+		directoryCount := summary.DirectoryCount()
+		fileCount := summary.FileCount()
+		contentSize := summary.Size()
+		if excludeSnapshots {
+			directoryCount -= summary.SnapshotDirectoryCount()
+			fileCount -= summary.SnapshotFileCount()
+			contentSize -= summary.SnapshotLength()
+		}
+
+		contentSizeText := formatCountNumber(contentSize, opts.humanReadable)
+		ecPolicy := summary.ErasureCodingPolicy()
+
+		var snapshotText string
+		if opts.showSnapshots {
+			snapshotText = formatCountSnapshots(summary, opts.humanReadable)
+		}
 
 		switch {
-		case showUsage:
-			if showEC {
-				fmt.Printf("%12s %15s %15s %15s %s %s\n",
-					nameQuota, remainingNameQuota, spaceQuota, remainingSpaceQuota, "EC:", p)
-			} else {
-				fmt.Printf("%12s %15s %15s %15s %s\n",
-					nameQuota, remainingNameQuota, spaceQuota, remainingSpaceQuota, p)
+		case opts.showUsage:
+			fmt.Printf("%12s %15s %15s %15s ",
+				nameQuota, remainingNameQuota, spaceQuota, remainingSpaceQuota)
+			if opts.showECPolicy {
+				fmt.Printf("%s ", ecPolicy)
 			}
-		case showQuota:
-			if showEC {
-				fmt.Printf("%12s %15s %15s %15s %12d %12d %18s %s %s\n",
-					nameQuota, remainingNameQuota, spaceQuota, remainingSpaceQuota,
-					summary.DirectoryCount(), summary.FileCount(), contentSize, "EC:", p)
-			} else {
-				fmt.Printf("%12s %15s %15s %15s %12d %12d %18s %s\n",
-					nameQuota, remainingNameQuota, spaceQuota, remainingSpaceQuota,
-					summary.DirectoryCount(), summary.FileCount(), contentSize, p)
+			if opts.showSnapshots {
+				fmt.Print(snapshotText)
 			}
+			fmt.Printf("%s\n", p)
+		case opts.showQuota:
+			fmt.Printf("%12s %15s %15s %15s %12d %12d %18s ",
+				nameQuota, remainingNameQuota, spaceQuota, remainingSpaceQuota,
+				directoryCount, fileCount, contentSizeText)
+			if opts.showECPolicy {
+				fmt.Printf("%s ", ecPolicy)
+			}
+			if opts.showSnapshots {
+				fmt.Print(snapshotText)
+			}
+			fmt.Printf("%s\n", p)
 		default:
-			if showEC {
-				fmt.Printf("%12d %12d %18s %s %s\n",
-					summary.DirectoryCount(), summary.FileCount(), contentSize, "EC:", p)
-			} else {
-				fmt.Printf("%12d %12d %18s %s\n",
-					summary.DirectoryCount(), summary.FileCount(), contentSize, p)
+			fmt.Printf("%12d %12d %18s ", directoryCount, fileCount, contentSizeText)
+			if opts.showECPolicy {
+				fmt.Printf("%s ", ecPolicy)
 			}
+			if opts.showSnapshots {
+				fmt.Print(snapshotText)
+			}
+			fmt.Printf("%s\n", p)
 		}
 	}
 }
 
-func printCountHeader(showQuota, showUsage, showEC bool) {
-	if showUsage {
-		if showEC {
-			fmt.Printf("%12s %15s %15s %15s %s %s\n",
-				"QUOTA", "REM_QUOTA", "SPACE_QUOTA", "REM_SPACE_QUOTA", "ERASURECODING_POLICY", "PATHNAME")
-		} else {
-			fmt.Printf("%12s %15s %15s %15s %s\n",
-				"QUOTA", "REM_QUOTA", "SPACE_QUOTA", "REM_SPACE_QUOTA", "PATHNAME")
+func printCountHeader(opts countOptions) {
+	if opts.showUsage {
+		fmt.Printf("%12s %15s %15s %15s ", "QUOTA", "REM_QUOTA", "SPACE_QUOTA", "REM_SPACE_QUOTA")
+		if opts.showECPolicy {
+			fmt.Printf("%s ", "ERASURECODING_POLICY")
 		}
-	} else if showQuota {
-		if showEC {
-			fmt.Printf("%12s %15s %15s %15s %12s %12s %18s %s %s\n",
-				"QUOTA", "REM_QUOTA", "SPACE_QUOTA", "REM_SPACE_QUOTA",
-				"DIR_COUNT", "FILE_COUNT", "CONTENT_SIZE", "ERASURECODING_POLICY", "PATHNAME")
-		} else {
-			fmt.Printf("%12s %15s %15s %15s %12s %12s %18s %s\n",
-				"QUOTA", "REM_QUOTA", "SPACE_QUOTA", "REM_SPACE_QUOTA",
-				"DIR_COUNT", "FILE_COUNT", "CONTENT_SIZE", "PATHNAME")
+		if opts.showSnapshots {
+			fmt.Print(countSnapshotHeader())
 		}
-	} else if showEC {
-		fmt.Printf("%12s %12s %18s %s %s\n",
-			"DIR_COUNT", "FILE_COUNT", "CONTENT_SIZE", "ERASURECODING_POLICY", "PATHNAME")
-	} else {
-		fmt.Printf("%12s %12s %18s %s\n",
-			"DIR_COUNT", "FILE_COUNT", "CONTENT_SIZE", "PATHNAME")
+		fmt.Println("PATHNAME")
+		return
 	}
+
+	if opts.showQuota {
+		fmt.Printf("%12s %15s %15s %15s %12s %12s %18s ",
+			"QUOTA", "REM_QUOTA", "SPACE_QUOTA", "REM_SPACE_QUOTA",
+			"DIR_COUNT", "FILE_COUNT", "CONTENT_SIZE")
+	} else {
+		fmt.Printf("%12s %12s %18s ", "DIR_COUNT", "FILE_COUNT", "CONTENT_SIZE")
+	}
+
+	if opts.showECPolicy {
+		fmt.Printf("%s ", "ERASURECODING_POLICY")
+	}
+	if opts.showSnapshots {
+		fmt.Print(countSnapshotHeader())
+	}
+	fmt.Println("PATHNAME")
+}
+
+func countSnapshotHeader() string {
+	return fmt.Sprintf("%18s %24s %24s %28s ",
+		"SNAPSHOT_LENGTH", "SNAPSHOT_FILE_COUNT", "SNAPSHOT_DIR_COUNT", "SNAPSHOT_SPACE_CONSUMED")
+}
+
+func formatCountSnapshots(summary *hdfs.ContentSummary, humanReadable bool) string {
+	length := formatCountNumber(summary.SnapshotLength(), humanReadable)
+	fileCount := formatCountNumber(int64(summary.SnapshotFileCount()), humanReadable)
+	dirCount := formatCountNumber(int64(summary.SnapshotDirectoryCount()), humanReadable)
+	space := formatCountNumber(summary.SnapshotSpaceConsumed(), humanReadable)
+
+	return fmt.Sprintf("%18s %24s %24s %28s ", length, fileCount, dirCount, space)
 }
 
 func quotaValues(summary *hdfs.ContentSummary) (string, string) {

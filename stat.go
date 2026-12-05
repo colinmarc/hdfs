@@ -143,3 +143,39 @@ func (fi *FileInfo) IsSymlink() bool {
 func (fi *FileInfo) HasAcl() bool {
 	return fi.status.GetFlags()&uint32(hdfs.HdfsFileStatusProto_HAS_ACL) != 0
 }
+
+// IsErasureCoded returns true if the file is stored using an erasure coding
+// policy instead of replication.
+func (fi *FileInfo) IsErasureCoded() bool {
+	return isErasureCodedStatus(fi.status)
+}
+
+// ErasureCodingPolicy returns the name of the erasure coding policy for the
+// file, or "Replicated" if the file uses replication. This mirrors the value
+// printed by `hadoop fs -ls -e` and `hadoop fs -count -e`.
+func (fi *FileInfo) ErasureCodingPolicy() string {
+	if policy := fi.status.GetEcPolicy(); policy != nil && policy.GetName() != "" {
+		return policy.GetName()
+	}
+
+	return "Replicated"
+}
+
+func isErasureCodedStatus(status *FileStatus) bool {
+	if status == nil {
+		return false
+	}
+
+	// Directories can carry an erasure coding policy for their future
+	// children, but their own data is not striped. Treating them as EC would
+	// make it impossible to list or traverse them.
+	if status.GetFileType() == hdfs.HdfsFileStatusProto_IS_DIR {
+		return false
+	}
+
+	if status.GetEcPolicy() != nil {
+		return true
+	}
+
+	return status.GetFlags()&uint32(hdfs.HdfsFileStatusProto_HAS_EC) != 0
+}

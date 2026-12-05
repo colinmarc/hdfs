@@ -63,6 +63,11 @@ func setrepFile(client *hdfs.Client, path string, replication uint16, wait bool)
 
 	current := 0
 	if hfi, ok := info.(*hdfs.FileInfo); ok {
+		// Hadoop ignores erasure-coded files when changing replication.
+		if hfi.IsErasureCoded() {
+			return nil
+		}
+
 		current = hfi.Replication()
 	}
 

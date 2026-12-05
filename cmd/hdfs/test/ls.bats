@@ -122,6 +122,15 @@ stat /_test_cmd/nonexistent: file does not exist
 OUT
 }
 
+@test "ls -ld separates columns and does not zero-pad the year" {
+  run $HDFS ls -ld /_test_cmd/ls/dir1
+  assert_success
+  # The size column must not merge into the date (years are four digits).
+  refute_match "0[0-9]{4}-" "$output"
+  # The timestamp must be separated from the path.
+  assert_match "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} +/_test_cmd/ls/dir1$" "$output"
+}
+
 teardown() {
   $HDFS rm -r /_test_cmd/ls
 }

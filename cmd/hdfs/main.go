@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/colinmarc/hdfs/v2"
-	"github.com/colinmarc/hdfs/v2/hadoopconf"
 	"github.com/pborman/getopt"
 )
 
@@ -21,38 +20,47 @@ var (
 	usage   = fmt.Sprintf(`Usage: %s COMMAND
 The flags available are a subset of the POSIX ones, but should behave similarly.
 
+Global options (accepted before or after the command):
+  -D<key>=<value>  Override a Hadoop configuration property
+  -fs <URI>        Override fs.defaultFS
+  -conf <FILE>     Load an additional Hadoop XML configuration file
+
 Valid commands:
-  ls [-lahRtuU] [FILE]...
-  rm [-rf] FILE...
+  ls [-CadhqRrStuUe] [FILE]...
+  rm [-Rrf] [-skipTrash] FILE...
   mv [-nT] SOURCE... DEST
   mkdir [-p] FILE...
-  touch [-c] FILE...
+  touch [-a] [-m] [-t TIMESTAMP] [-c] FILE...
   touchz FILE...
-  chmod [-R] OCTAL-MODE FILE...
+  chmod [-R] MODE FILE...
   chown [-R] OWNER[:GROUP] FILE...
   chgrp [-R] GROUP FILE...
-  cat SOURCE...
+  cat [-ignoreCrc] SOURCE...
   head [-n LINES | -c BYTES] SOURCE...
-  tail [-n LINES | -c BYTES] SOURCE...
-  test [-defsz] FILE...
-  du [-sh] FILE...
-  df [-h]
-  count [-qhvue] FILE...
+  tail [-f [-s MILLIS]] [-n LINES | -c BYTES] SOURCE...
+  test [-defrszw] FILE...
+  du [-svhx] FILE...
+  df [-h] [FILE]...
+  count [-qhvuexs] FILE...
   stat [FORMAT] FILE...
   find [FILE...] [-name PATTERN] [-iname PATTERN] [-print | -print0]
-  checksum FILE...
+  checksum [-v] FILE...
   text [-ignoreCrc] SOURCE...
-  get SOURCE... DEST
-  getmerge [-n] SOURCE DEST
-  copyToLocal SOURCE... DEST
-  put [-f] SOURCE... DEST
-  copyFromLocal [-f] SOURCE... DEST
-  moveFromLocal [-f] SOURCE... DEST
+  get [-f] [-p] [-ignoreCrc] SOURCE... DEST
+  getmerge [-nl] [-skip-empty-file] SOURCE... DEST
+  copyToLocal [-f] [-p] [-ignoreCrc] SOURCE... DEST
+  put [-f] [-p] [-d] [-l] SOURCE... DEST
+  copyFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
+  moveFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
   moveToLocal SOURCE DEST
   appendToFile SOURCE... DEST
-  cp [-fpd] SOURCE... DEST
+  cp [-f] [-p[topax]] [-d] SOURCE... DEST
   rmdir [--ignore-fail-on-non-empty] DIR...
-  truncate SIZE FILE
+  truncate [-w] SIZE FILE...
+  concat TARGET SOURCE...
+  lsr [FILE]...
+  rmr FILE...
+  dus FILE...
   setrep [-Rw] REPLICATION FILE...
   createSnapshot DIR [NAME]
   deleteSnapshot DIR NAME
@@ -74,9 +82,16 @@ Valid commands:
 	lsu    = lsOpts.Bool('u')
 	lsc    = lsOpts.Bool('c')
 	lsU    = lsOpts.Bool('U')
+	lsC    = lsOpts.Bool('C')
+	lsD    = lsOpts.Bool('d')
+	lsQ    = lsOpts.Bool('q')
+	lsS    = lsOpts.Bool('S')
+	lsRev  = lsOpts.Bool('r')
+	lse    = lsOpts.Bool('e')
 
 	rmOpts = getopt.New()
 	rmr    = rmOpts.Bool('r')
+	rmR    = rmOpts.Bool('R')
 	rmf    = rmOpts.Bool('f')
 
 	mvOpts = getopt.New()
@@ -92,9 +107,14 @@ Valid commands:
 	testd    = testOpts.Bool('d')
 	testz    = testOpts.Bool('z')
 	tests    = testOpts.Bool('s')
+	testr    = testOpts.Bool('r')
+	testw    = testOpts.Bool('w')
 
 	touchOpts = getopt.New()
 	touchc    = touchOpts.Bool('c')
+	toucha    = touchOpts.Bool('a')
+	touchm    = touchOpts.Bool('m')
+	toucht    = touchOpts.String('t', "")
 
 	chmodOpts = getopt.New()
 	chmodR    = chmodOpts.Bool('R')
@@ -102,16 +122,21 @@ Valid commands:
 	chownOpts = getopt.New()
 	chownR    = chownOpts.Bool('R')
 
-	headTailOpts = getopt.New()
-	headtailn    = headTailOpts.Int64('n', -1)
-	headtailc    = headTailOpts.Int64('c', -1)
+	headOpts = getopt.New()
+	headn    = headOpts.Int64('n', -1)
+	headc    = headOpts.Int64('c', -1)
+
+	tailOpts = getopt.New()
+	tailn    = tailOpts.Int64('n', -1)
+	tailc    = tailOpts.Int64('c', -1)
+	tailf    = tailOpts.Bool('f')
+	tails    = tailOpts.Int64('s', 5000)
 
 	duOpts = getopt.New()
 	dus    = duOpts.Bool('s')
 	duh    = duOpts.Bool('h')
-
-	getmergeOpts = getopt.New()
-	getmergen    = getmergeOpts.Bool('n')
+	duv    = duOpts.Bool('v')
+	dux    = duOpts.Bool('x')
 
 	dfOpts = getopt.New()
 	dfh    = dfOpts.Bool('h')
@@ -125,14 +150,28 @@ Valid commands:
 	countV    = countOpts.Bool('v')
 	countU    = countOpts.Bool('u')
 	countE    = countOpts.Bool('e')
+	countX    = countOpts.Bool('x')
+	countS    = countOpts.Bool('s')
 
 	cpOpts = getopt.New()
 	cpf    = cpOpts.Bool('f')
-	cpp    = cpOpts.Bool('p')
 	cpd    = cpOpts.Bool('d')
 
 	putOpts = getopt.New()
 	putf    = putOpts.Bool('f')
+	putp    = putOpts.Bool('p')
+	putd    = putOpts.Bool('d')
+	putl    = putOpts.Bool('l')
+
+	getOpts = getopt.New()
+	getf    = getOpts.Bool('f')
+	getp    = getOpts.Bool('p')
+
+	truncateOpts = getopt.New()
+	truncateW    = truncateOpts.Bool('w')
+
+	checksumOpts = getopt.New()
+	checksumV    = checksumOpts.Bool('v')
 
 	getfaclOpts = getopt.New()
 	getfaclR    = getfaclOpts.Bool('R')
@@ -166,10 +205,13 @@ func init() {
 	touchOpts.SetUsage(printHelp)
 	chmodOpts.SetUsage(printHelp)
 	chownOpts.SetUsage(printHelp)
-	headTailOpts.SetUsage(printHelp)
+	headOpts.SetUsage(printHelp)
+	tailOpts.SetUsage(printHelp)
 	duOpts.SetUsage(printHelp)
-	getmergeOpts.SetUsage(printHelp)
 	dfOpts.SetUsage(printHelp)
+	getOpts.SetUsage(printHelp)
+	truncateOpts.SetUsage(printHelp)
+	checksumOpts.SetUsage(printHelp)
 	testOpts.SetUsage(printHelp)
 	chgrpOpts.SetUsage(printHelp)
 	countOpts.SetUsage(printHelp)
@@ -183,12 +225,15 @@ func init() {
 }
 
 func main() {
-	if len(os.Args) < 2 {
+	argv, err := extractGlobalOptions(os.Args[1:])
+	if err != nil {
+		fatal(err)
+	}
+	if len(argv) == 0 {
 		fatalWithUsage()
 	}
 
-	command := os.Args[1]
-	argv := os.Args[1:]
+	command := argv[0]
 	switch command {
 	case "-v", "--version":
 		fmt.Println("gohdfs version", version)
@@ -206,10 +251,24 @@ func main() {
 			timeMode = lsTimeAccess
 		}
 
-		ls(lsOpts.Args(), *lsl, *lsa, *lsh, *lsR, timeMode, *lsU)
+		ls(lsOpts.Args(), lsOptions{
+			long:             *lsl,
+			all:              *lsa,
+			humanReadable:    *lsh,
+			recursive:        *lsR,
+			timeMode:         timeMode,
+			noSort:           *lsU,
+			pathOnly:         *lsC,
+			dirsAsFiles:      *lsD,
+			hideNonPrintable: *lsQ,
+			sortSize:         *lsS,
+			reverse:          *lsRev,
+			showECPolicy:     *lse,
+		})
 	case "rm":
+		argv, _ = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
 		rmOpts.Parse(argv)
-		rm(rmOpts.Args(), *rmr, *rmf)
+		rm(rmOpts.Args(), *rmr || *rmR, *rmf)
 	case "mv":
 		mvOpts.Parse(argv)
 		mv(mvOpts.Args(), !*mvn, *mvT)
@@ -218,7 +277,12 @@ func main() {
 		mkdir(mkdirOpts.Args(), *mkdirp)
 	case "touch":
 		touchOpts.Parse(argv)
-		touch(touchOpts.Args(), *touchc)
+		touch(touchOpts.Args(), touchOptions{
+			noCreate:   *touchc,
+			accessOnly: *toucha,
+			modOnly:    *touchm,
+			timestamp:  *toucht,
+		})
 	case "chown":
 		chownOpts.Parse(argv)
 		chown(chownOpts.Args(), *chownR)
@@ -229,52 +293,120 @@ func main() {
 		chgrpOpts.Parse(argv)
 		chgrp(chgrpOpts.Args(), *chgrpR)
 	case "cat":
-		cat(argv[1:])
+		var ignoreCrc bool
+		argv, ignoreCrc = stripIgnoreCrc(argv)
+		cat(argv[1:], ignoreCrc)
 	case "appendToFile":
 		appendToFile(argv[1:])
 	case "copyFromLocal":
 		putOpts.Parse(argv)
-		put(putOpts.Args(), *putf)
+		put(putOpts.Args(), putOptions{
+			force:       *putf,
+			preserve:    *putp,
+			directWrite: *putd,
+			lazyPersist: *putl,
+		})
 	case "copyToLocal":
-		get(argv[1:])
-	case "head", "tail":
-		headTailOpts.Parse(argv)
-		printSection(headTailOpts.Args(), *headtailn, *headtailc, (command == "tail"))
+		fallthrough
+	case "get":
+		var ignoreCrc bool
+		argv, ignoreCrc = stripIgnoreCrc(argv)
+		getOpts.Parse(argv)
+		get(getOpts.Args(), getOptions{
+			force:     *getf,
+			preserve:  *getp,
+			ignoreCrc: ignoreCrc,
+		})
+	case "head":
+		headOpts.Parse(argv)
+		printSection(headOpts.Args(), *headn, *headc, false)
+	case "tail":
+		tailOpts.Parse(argv)
+		tail(tailOpts.Args(), *tailn, *tailc, *tailf, time.Duration(*tails)*time.Millisecond)
 	case "du":
 		duOpts.Parse(argv)
-		du(duOpts.Args(), *dus, *duh)
+		du(duOpts.Args(), *dus, *duh, *duv, *dux)
 	case "checksum":
-		checksum(argv[1:])
-	case "get":
-		get(argv[1:])
+		checksumOpts.Parse(argv)
+		checksum(checksumOpts.Args(), *checksumV)
 	case "getmerge":
-		getmergeOpts.Parse(argv)
-		getmerge(getmergeOpts.Args(), *getmergen)
+		paths, addNewlines, skipEmpty, err := parseGetmergeArgs(argv[1:])
+		if err != nil {
+			fatal(err)
+		}
+		getmerge(paths, addNewlines, skipEmpty)
 	case "put":
 		putOpts.Parse(argv)
-		put(putOpts.Args(), *putf)
+		put(putOpts.Args(), putOptions{
+			force:       *putf,
+			preserve:    *putp,
+			directWrite: *putd,
+			lazyPersist: *putl,
+		})
 	case "moveFromLocal":
 		putOpts.Parse(argv)
-		moveFromLocal(putOpts.Args(), *putf)
+		moveFromLocal(putOpts.Args(), putOptions{
+			force:       *putf,
+			preserve:    *putp,
+			directWrite: *putd,
+			lazyPersist: *putl,
+		})
 	case "moveToLocal":
 		moveToLocal(argv[1:])
 	case "cp":
-		cpOpts.Parse(argv)
-		// -d is accepted for compatibility; no ._COPYING_ file is created.
-		_ = cpd
-		cp(cpOpts.Args(), *cpf, *cpp)
+		cpArgs, preserve, err := parseCpArgs(argv[1:])
+		if err != nil {
+			fatal(err)
+		}
+		cpOpts.Parse(append([]string{argv[0]}, cpArgs...))
+		cp(cpOpts.Args(), *cpf, preserve)
 	case "rmdir":
 		rmdirOpts.Parse(argv)
 		rmdir(rmdirOpts.Args(), *rmdirIgnore)
 	case "count":
 		countOpts.Parse(argv)
-		count(countOpts.Args(), *countQ, *countH, *countV, *countU, *countE)
+		count(countOpts.Args(), countOptions{
+			showQuota:        *countQ,
+			humanReadable:    *countH,
+			verbose:          *countV,
+			showUsage:        *countU,
+			showECPolicy:     *countE,
+			excludeSnapshots: *countX,
+			showSnapshots:    *countS,
+		})
 	case "stat":
 		stat(argv[1:])
 	case "find":
 		find(argv[1:])
 	case "text":
-		text(stripIgnoreCrcFlag(argv[1:]))
+		var ignoreCrc bool
+		argv, ignoreCrc = stripIgnoreCrc(argv)
+		text(argv[1:], ignoreCrc)
+	case "concat":
+		concat(argv[1:])
+	case "lsr":
+		lsOpts.Parse(append([]string{argv[0], "-R"}, argv[1:]...))
+		ls(lsOpts.Args(), lsOptions{
+			long:             *lsl,
+			all:              *lsa,
+			humanReadable:    *lsh,
+			recursive:        true,
+			timeMode:         lsTimeName,
+			noSort:           *lsU,
+			pathOnly:         *lsC,
+			dirsAsFiles:      *lsD,
+			hideNonPrintable: *lsQ,
+			sortSize:         *lsS,
+			reverse:          *lsRev,
+			showECPolicy:     *lse,
+		})
+	case "rmr":
+		argv, _ = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
+		rmOpts.Parse(append([]string{argv[0], "-r"}, argv[1:]...))
+		rm(rmOpts.Args(), true, *rmf)
+	case "dus":
+		duOpts.Parse(append([]string{argv[0], "-s"}, argv[1:]...))
+		du(duOpts.Args(), true, *duh, *duv, *dux)
 	case "touchz":
 		touchz(argv[1:])
 	case "setrep":
@@ -299,12 +431,13 @@ func main() {
 		setfattr(setfattrOpts.Args(), *setfattrN, *setfattrV, *setfattrX)
 	case "df":
 		dfOpts.Parse(argv)
-		df(*dfh)
+		df(dfOpts.Args(), *dfh)
 	case "test":
 		testOpts.Parse(argv)
-		test(testOpts.Args(), *teste, *testf, *testd, *testz, *tests)
+		test(testOpts.Args(), *teste, *testf, *testd, *testz, *tests, *testr, *testw)
 	case "truncate":
-		truncate(argv[1:])
+		truncateOpts.Parse(argv)
+		truncate(truncateOpts.Args(), *truncateW)
 	case "usage":
 		printUsage(argv[1:])
 	// it's a seeeeecret command
@@ -348,14 +481,6 @@ func printUsage(args []string) {
 	}
 }
 
-func stripIgnoreCrcFlag(args []string) []string {
-	for len(args) > 0 && (args[0] == "-ignoreCrc" || args[0] == "--ignoreCrc") {
-		args = args[1:]
-	}
-
-	return args
-}
-
 func fatal(msg ...interface{}) {
 	fmt.Fprintln(os.Stderr, msg...)
 	os.Exit(1)
@@ -372,15 +497,16 @@ func fatalWithUsage(msg ...interface{}) {
 }
 
 func getClient(namenode string) (*hdfs.Client, error) {
-	if cachedClients[namenode] != nil {
-		return cachedClients[namenode], nil
-	}
-
-	if namenode == "" {
+	if namenode == "" && confOverrides["fs.defaultFS"] == "" {
 		namenode = os.Getenv("HADOOP_NAMENODE")
 	}
 
-	conf, err := hadoopconf.LoadFromEnvironment()
+	cacheKey := namenode + "\x00" + globalOptionsKey()
+	if cachedClients[cacheKey] != nil {
+		return cachedClients[cacheKey], nil
+	}
+
+	conf, err := loadHadoopConf()
 	if err != nil {
 		return nil, fmt.Errorf("Problem loading configuration: %s", err)
 	}
@@ -426,11 +552,31 @@ func getClient(namenode string) (*hdfs.Client, error) {
 	options.NamenodeDialFunc = dialFunc
 	options.DatanodeDialFunc = dialFunc
 
+	// Pipeline recovery mirrors the Java client. It can be disabled for
+	// debugging with HDFS_DATANODE_RECOVERY=0.
+	options.DatanodeRecovery = !isFalseEnv("HDFS_DATANODE_RECOVERY")
+
+	// An idle timeout prevents a stalled datanode from hanging the command.
+	// dfs.client.socket-timeout (set by ClientOptionsFromConf) wins when
+	// present; otherwise use Hadoop's 60 second default.
+	if options.DatanodeReadTimeout == 0 {
+		options.DatanodeReadTimeout = 60 * time.Second
+	}
+
 	c, err := hdfs.NewClient(options)
 	if err != nil {
 		return nil, fmt.Errorf("Couldn't connect to namenode: %s", err)
 	}
 
-	cachedClients[namenode] = c
+	cachedClients[cacheKey] = c
 	return c, nil
+}
+
+func isFalseEnv(name string) bool {
+	switch strings.ToLower(os.Getenv(name)) {
+	case "0", "false", "no", "off":
+		return true
+	default:
+		return false
+	}
 }

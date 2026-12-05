@@ -6,18 +6,33 @@ setup() {
   $HDFS mkdir -p /_test_cmd/checksum/dir
 }
 
-@test "checksum" {
-  FOO_CHECKSUM=$($HADOOP_FS -checksum hdfs://$HADOOP_NAMENODE/_test/foo.txt | tail -1 | awk '{ print substr($3, 25, 32) }')
+@test "checksum matches hadoop fs" {
+  expected=$($HADOOP_FS -checksum /_test/foo.txt)
 
   run $HDFS checksum /_test/foo.txt
   assert_success
-  assert_output <<OUT
-$FOO_CHECKSUM /_test/foo.txt
-OUT
+  assert_output "$expected"
+}
+
+@test "checksum -v matches hadoop fs" {
+  expected=$($HADOOP_FS -checksum -v /_test/foo.txt)
+
+  run $HDFS checksum -v /_test/foo.txt
+  assert_success
+  assert_output "$expected"
+}
+
+@test "checksum of an empty file matches hadoop fs" {
+  $HDFS touchz /_test_cmd/checksum/empty
+  expected=$($HADOOP_FS -checksum /_test_cmd/checksum/empty)
+
+  run $HDFS checksum /_test_cmd/checksum/empty
+  assert_success
+  assert_output "$expected"
 }
 
 @test "checksum nonexistent" {
-  run $HDFS cat /_test_cmd/nonexistent
+  run $HDFS checksum /_test_cmd/nonexistent
   assert_failure
   assert_output <<OUT
 open /_test_cmd/nonexistent: file does not exist

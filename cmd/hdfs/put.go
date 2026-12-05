@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -11,7 +12,14 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func put(args []string, force bool) {
+type putOptions struct {
+	force       bool
+	preserve    bool
+	directWrite bool // accepted for Hadoop compatibility; no temp file is used
+	lazyPersist bool
+}
+
+func put(args []string, opts putOptions) {
 	if len(args) < 2 {
 		fatalWithUsage()
 	}
@@ -35,7 +43,7 @@ func put(args []string, force bool) {
 
 	for _, arg := range args[:len(args)-1] {
 		if arg == "-" {
-			putFromStdin(client, dest, force)
+			putFromStdin(client, dest, opts)
 			continue
 		}
 
@@ -44,21 +52,21 @@ func put(args []string, force bool) {
 			fatal(err)
 		}
 
-		putFromFile(client, source, dest, force)
+		putFromFile(client, source, dest, opts)
 	}
 }
 
-func putFromStdin(client *hdfs.Client, dest string, force bool) {
+func putFromStdin(client *hdfs.Client, dest string, opts putOptions) {
 	// If the destination exists, regardless of what it is, bail out unless
 	// -f was given (in which case it is overwritten atomically below).
 	_, err := client.Stat(dest)
-	if err == nil && !force {
+	if err == nil && !opts.force {
 		fatal(&os.PathError{"put", dest, os.ErrExist})
 	} else if err != nil && !os.IsNotExist(err) {
 		fatal(err)
 	}
 
-	mode := 0755 | os.ModeDir
+	mode := os.FileMode(0755)
 	parentDir := path.Dir(dest)
 	if parentDir != "." && parentDir != "/" {
 		if err := client.MkdirAll(parentDir, mode); err != nil {
@@ -66,7 +74,7 @@ func putFromStdin(client *hdfs.Client, dest string, force bool) {
 		}
 	}
 
-	writer, err := createForPut(client, dest, force)
+	writer, err := createForPut(client, dest, opts, 0)
 	if err != nil {
 		fatal(err)
 	}
@@ -81,7 +89,7 @@ func putFromStdin(client *hdfs.Client, dest string, force bool) {
 	}
 }
 
-func putFromFile(client *hdfs.Client, source string, dest string, force bool) {
+func putFromFile(client *hdfs.Client, source string, dest string, opts putOptions) {
 	// If the destination is an existing directory, place it inside. Otherwise,
 	// the destination is really the parent directory, and we need to rename the
 	// source directory as we copy.
@@ -89,14 +97,21 @@ func putFromFile(client *hdfs.Client, source string, dest string, force bool) {
 	if err == nil {
 		if existing.IsDir() {
 			dest = path.Join(dest, filepath.Base(source))
-		} else if !force {
+		} else if !opts.force {
 			fatal(&os.PathError{"mkdir", dest, os.ErrExist})
 		}
 	} else if !os.IsNotExist(err) {
 		fatal(err)
 	}
 
-	mode := 0755 | os.ModeDir
+	type preservedDir struct {
+		local  string
+		remote string
+		mtime  time.Time
+	}
+
+	mode := os.FileMode(0755)
+	var preservedDirs []preservedDir
 	err = filepath.Walk(source, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -111,26 +126,52 @@ func putFromFile(client *hdfs.Client, source string, dest string, force bool) {
 		// forward slashes.
 		fullDest := path.Join(dest, filepath.ToSlash(rel))
 		if fi.IsDir() {
-			client.Mkdir(fullDest, mode)
-		} else {
-			writer, err := createForPut(client, fullDest, force)
-			if err != nil {
-				return err
+			dirMode := mode
+			if opts.preserve {
+				dirMode = hdfsPermissions(fi.Mode())
 			}
 
-			reader, err := os.Open(p)
-			if err != nil {
-				writer.Close()
+			if err := client.Mkdir(fullDest, dirMode); err != nil {
 				return err
 			}
-
-			defer reader.Close()
-			if _, err := io.Copy(writer, reader); err != nil {
-				writer.Close()
-				return err
+			if opts.preserve {
+				preservedDirs = append(preservedDirs, preservedDir{p, fullDest, fi.ModTime()})
 			}
+			return nil
+		}
 
-			if err := closeWriter(writer); err != nil {
+		perm := os.FileMode(0)
+		if opts.preserve {
+			perm = hdfsPermissions(fi.Mode())
+		}
+
+		writer, err := createForPut(client, fullDest, opts, perm)
+		if err != nil {
+			return err
+		}
+
+		reader, err := os.Open(p)
+		if err != nil {
+			writer.Close()
+			return err
+		}
+
+		_, err = io.Copy(writer, reader)
+		closeErr := reader.Close()
+		if err != nil {
+			writer.Close()
+			return err
+		} else if closeErr != nil {
+			writer.Close()
+			return closeErr
+		}
+
+		if err := closeWriter(writer); err != nil {
+			return err
+		}
+
+		if opts.preserve {
+			if err := preserveRemoteTimes(client, fullDest, fi); err != nil {
 				return err
 			}
 		}
@@ -141,16 +182,35 @@ func putFromFile(client *hdfs.Client, source string, dest string, force bool) {
 	if err != nil {
 		fatal(err)
 	}
+
+	// Children first: creating files under a directory updates its mtime.
+	for i := len(preservedDirs) - 1; i >= 0; i-- {
+		dir := preservedDirs[i]
+		if err := client.Chtimes(dir.remote, dir.mtime, dir.mtime); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+		}
+	}
 }
 
 // createForPut opens dest for writing. With force, the namenode truncates an
 // existing file in the same RPC (CREATE|OVERWRITE) rather than rejecting it,
 // matching the Java client's `put -f` behavior.
-func createForPut(client *hdfs.Client, dest string, force bool) (*hdfs.FileWriter, error) {
-	if force {
-		return client.CreateWithOverwrite(dest)
-	}
-	return client.Create(dest)
+func createForPut(client *hdfs.Client, dest string, opts putOptions, perm os.FileMode) (*hdfs.FileWriter, error) {
+	return client.CreateWithOptions(dest, hdfs.CreateOptions{
+		Overwrite:   opts.force,
+		LazyPersist: opts.lazyPersist,
+		Perm:        perm,
+	})
+}
+
+// preserveRemoteTimes copies the local modification time onto a remote file.
+// Ownership is not copied: HDFS user and group names do not map reliably from
+// local UIDs/GIDs, and the namenode may reject the change for non-superusers.
+func preserveRemoteTimes(client *hdfs.Client, dest string, fi os.FileInfo) error {
+	// Use the same timestamp for atime and mtime, since os.FileInfo does not
+	// expose a portable access time.
+	return client.Chtimes(dest, fi.ModTime(), fi.ModTime())
 }
 
 // closeWriter retries Close while the namenode reports that the file is still

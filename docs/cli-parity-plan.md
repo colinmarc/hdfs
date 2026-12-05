@@ -1,6 +1,7 @@
 # CLI parity plan (Hadoop 3.5 `hadoop fs`)
 
-> Status: the P0 section is implemented. P1 and P2 are still open.
+> Status: the P0 and P1 sections are implemented, with the exception of
+> observer-node reads. P2 (erasure-coded data I/O) is still open.
 
 This plan tracks the gap between the Go `hdfs` CLI and the Java
 `hadoop fs` shell for the features targeted at Hadoop 3.x. Hadoop 2.x
@@ -73,19 +74,32 @@ protocol fields degrade gracefully when the namenode does not send them.
 - Fail fast, with a clear error, when opening, appending to, or creating
   files in erasure-coded directories. Reading EC files is a P2 milestone.
 
-## P1 — trash, concurrency, admin surface
+## P1 — trash, concurrency, admin surface (implemented)
 
 - Trash subsystem: `fs.trash.interval`, `.Trash/Current`, checkpoints,
-  `rm -skipTrash`, `rm -safely`, `expunge [-immediate]`.
-- `cp`/`get`/`put` `-t <threads>` and `-q <queue>`; consider a namenode
-  RPC connection pool because `NamenodeConnection.Execute` serializes
-  calls today.
-- `count -t <storage type>` via `getQuotaUsage`.
+  `rm -skipTrash`, `rm -safely`, `expunge [-immediate]`. A non-zero
+  `fs.trash.interval` reported by `getServerDefaults` overrides the local
+  configuration, matching `Trash.moveToAppropriateTrash`. Trash inside
+  encryption zones is not special-cased.
+- `cp`/`get`/`put` `-t <threads>` and `-q <queue>`. Copies are bounded by a
+  worker pool whose queue falls back to running the task in the caller when
+  full, like `ThreadPoolExecutor.CallerRunsPolicy`. The namenode connection is
+  still serialized; a connection pool remains a possible follow-up.
+- `count -t <storage type>` via `getQuotaUsage`, with the Java client's
+  per-type columns (only effective with `-q` or `-u`).
 - Read-only admin commands built on already-vendored RPCs:
-  `ec` policy list/get, `crypto -listZones`, `snapshotDiff`,
-  `dfsadmin -report/-live/-dead`, `storagepolicies -listPolicies`,
+  `ec -listPolicies/-listCodecs/-getPolicy`, `crypto -listZones`,
+  `snapshotDiff`, `dfsadmin -report` with `-live`/`-dead`/decommission and
+  maintenance filters, `storagepolicies -listPolicies/-getStoragePolicy`, and
   `haadmin -getServiceState`.
-- Namenode retry policy for idempotent RPCs; observer-node reads.
+- `allowSnapshot` and `disallowSnapshot` were added to support snapshot
+  workflows.
+- Namenode RPCs on a read-only whitelist are retried after transport errors
+  (up to two additional attempts), so an HA failover does not fail a listing
+  or a metadata read. Mutating calls are never retried.
+- Remaining: observer-node reads. The client already fails over on
+  `StandbyException`, but it does not implement `dfs.ha.allow.stale.reads` or
+  observer-specific block location handling.
 
 ## P2 — erasure coding
 

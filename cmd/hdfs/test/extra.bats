@@ -302,13 +302,13 @@ OUT
 @test "usage" {
   run $HDFS usage cp
   assert_success
-  assert_output "cp [-f] [-p[topax]] [-d] SOURCE... DEST"
+  assert_output "cp [-f] [-p[topax]] [-d] [-t THREADS] [-q QUEUE] SOURCE... DEST"
 }
 
 @test "usage put" {
   run $HDFS usage put
   assert_success
-  assert_output "put [-f] [-p] [-d] [-l] SOURCE... DEST"
+  assert_output "put [-f] [-p] [-d] [-l] [-t THREADS] [-q QUEUE] SOURCE... DEST"
 }
 
 teardown() {

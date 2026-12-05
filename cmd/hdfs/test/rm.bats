@@ -12,7 +12,7 @@ setup() {
 @test "rm" {
   run $HDFS rm /_test_cmd/rm/a
   assert_success
-  assert_output ""
+  assert_output "Deleted /_test_cmd/rm/a"
 
   run $HDFS ls /_test_cmd/rm/a
   assert_failure
@@ -21,7 +21,7 @@ setup() {
 @test "rm dir" {
   run $HDFS rm -r /_test_cmd/rm/dir
   assert_success
-  assert_output ""
+  assert_output "Deleted /_test_cmd/rm/dir"
 
   run $HDFS ls /_test_cmd/rm/dir
   assert_failure
@@ -55,5 +55,5 @@ OUT
 }
 
 teardown() {
-  $HDFS rm -r /_test_cmd/rm
+  $HDFS rm -r /_test_cmd/rm >/dev/null 2>&1 || true
 }

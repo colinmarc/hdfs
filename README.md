@@ -152,8 +152,16 @@ algorithm name and serialized checksum used by `hdfs checksum`),
 `Client.CheckAccess`, `Client.Concat`, `Client.ChtimesPartial`, and
 `Client.Namenodes`. `ClientOptions.DatanodeReadTimeout` bounds how long a read
 waits for the next datanode packet. Erasure-coded metadata is visible through
-`FileInfo.IsErasureCoded` and `FileInfo.ErasureCodingPolicy`; data I/O returns
-`ErrErasureCoded`.
+`FileInfo.IsErasureCoded`, `FileInfo.ErasureCodingPolicy`, and
+`FileInfo.StoragePolicyID`; data I/O returns `ErrErasureCoded`.
+
+Read-only admin RPCs are exposed too: `Client.GetQuotaUsage`,
+`Client.GetErasureCodingPolicies`/`GetErasureCodingPolicy`/
+`GetErasureCodingCodecs`, `Client.ListEncryptionZones`,
+`Client.GetStoragePolicies`/`GetStoragePolicy`,
+`Client.GetDatanodeReport`, `Client.GetReplicatedBlockStats`,
+`Client.GetECBlockGroupStats`, `Client.SafeMode`, `Client.HAServiceState`, and
+`Client.SnapshotDiff`.
 
 ## Features at a glance
 
@@ -171,7 +179,9 @@ waits for the next datanode packet. Erasure-coded metadata is visible through
 | Checksums, truncate, `setrep`, `statfs` | Yes | Yes |
 | `hadoop fs` flags and output formats | — | Yes (`-D`, `du`, `count`, `ls -e`, ...) |
 | Erasure-coded files | metadata only | metadata only (fail fast on I/O) |
-| Trash (`-skipTrash` accepted) | — | not implemented yet |
+| Trash (`.Trash/Current`, checkpoints, `expunge`) | — | Yes |
+| Read-only admin commands | Yes | `dfsadmin`, `ec`, `crypto`, `storagepolicies`, `haadmin`, `snapshotDiff` |
+| Concurrent `put`/`get`/`cp` (`-t`, `-q`) | — | Yes |
 | Glob expansion, bash completion | — | Yes |
 
 ## Writing and syncing data
@@ -263,7 +273,8 @@ unix verbs:
 
     Valid commands:
       ls [-CadhqRrStuUe] [FILE]...
-      rm [-Rrf] [-skipTrash] FILE...
+      rm [-f] [-r|-R] [-skipTrash] [-safely] FILE...
+      expunge [-immediate]
       mv [-nT] SOURCE... DEST
       mkdir [-p] FILE...
       touch [-a] [-m] [-t TIMESTAMP] [-c] FILE...
@@ -277,20 +288,20 @@ unix verbs:
       test [-defrszw] FILE...
       du [-svhx] FILE...
       df [-h] [FILE]...
-      count [-qhvuexs] FILE...
+      count [-qhvuexs] [-t TYPES] FILE...
       stat [FORMAT] FILE...
       find [FILE...] [-name PATTERN] [-iname PATTERN] [-print | -print0]
       checksum [-v] FILE...
       text [-ignoreCrc] SOURCE...
-      get [-f] [-p] [-ignoreCrc] SOURCE... DEST
+      get [-f] [-p] [-ignoreCrc] [-t THREADS] [-q QUEUE] SOURCE... DEST
       getmerge [-nl] [-skip-empty-file] SOURCE... DEST
-      copyToLocal [-f] [-p] [-ignoreCrc] SOURCE... DEST
-      put [-f] [-p] [-d] [-l] SOURCE... DEST
-      copyFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
-      moveFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
+      copyToLocal [-f] [-p] [-ignoreCrc] [-t THREADS] [-q QUEUE] SOURCE... DEST
+      put [-f] [-p] [-d] [-l] [-t THREADS] [-q QUEUE] SOURCE... DEST
+      copyFromLocal [-f] [-p] [-d] [-l] [-t THREADS] [-q QUEUE] SOURCE... DEST
+      moveFromLocal [-f] [-p] [-d] [-l] [-t THREADS] [-q QUEUE] SOURCE... DEST
       moveToLocal SOURCE DEST
       appendToFile SOURCE... DEST
-      cp [-f] [-p[topax]] [-d] SOURCE... DEST
+      cp [-f] [-p[topax]] [-d] [-t THREADS] [-q QUEUE] SOURCE... DEST
       rmdir [--ignore-fail-on-non-empty] DIR...
       truncate [-w] SIZE FILE...
       concat TARGET SOURCE...
@@ -298,14 +309,22 @@ unix verbs:
       rmr FILE...
       dus FILE...
       setrep [-Rw] REPLICATION FILE...
+      allowSnapshot DIR
+      disallowSnapshot DIR
       createSnapshot DIR [NAME]
       deleteSnapshot DIR NAME
       renameSnapshot DIR OLD NEW
+      snapshotDiff DIR FROM TO
       getfacl [-R] PATH...
       setfacl [-R] {-b|-k} [-m|-x ACL] PATH...
       setfacl [-R] --set ACL PATH...
       getfattr [-R] {-n NAME | -d} [-e ENC] PATH...
       setfattr {-n NAME [-v VALUE] | -x NAME} PATH...
+      dfsadmin -report [-live] [-dead] [-decommissioning] [-enteringmaintenance] [-inmaintenance]
+      ec -listPolicies | -listCodecs | -getPolicy -path PATH
+      crypto -listZones
+      storagepolicies -listPolicies | -getStoragePolicy -path PATH
+      haadmin -getServiceState NAMENODE
       usage [COMMAND...]
 
 #### Hadoop `fs` compatibility
@@ -334,8 +353,23 @@ Notable flags and commands beyond the unix-style core:
 * `touch -a -m -t`, `truncate -w`, `test -r -w`, `tail -f`, `cat -ignoreCrc`,
   `getmerge -nl -skip-empty-file`, `chmod` symbolic modes, and the `concat`,
   `lsr`, `rmr`, and `dus` commands.
-* `rm -skipTrash` is accepted, but the trash subsystem itself is not
-  implemented yet: deletions are always permanent.
+* `put -t/-q`, `get -t/-q`, and `cp -t/-q` — concurrent file copies, with the
+  Java client's thread count and bounded work queue (the queue falls back to
+  running the copy in the caller when full).
+* `count -t <type>` — per-storage-type quota columns (`DISK`, `SSD`,
+  `ARCHIVE`, ...), effective together with `-q` or `-u`.
+* `dfsadmin -report [-live] [-dead] ...`, `ec -listPolicies/-listCodecs/
+  -getPolicy`, `crypto -listZones`, `storagepolicies -listPolicies/
+  -getStoragePolicy`, `haadmin -getServiceState`, and
+  `snapshotDiff <dir> <from> <to>` — read-only admin commands built on the
+  namenode RPCs already used by the client.
+* The trash subsystem follows `fs.trash.interval` (a non-zero value reported
+  by the namenode wins, as in `Trash.moveToAppropriateTrash`). `rm` moves
+  entries to `/user/<user>/.Trash/Current/<absolute path>`; `rm -skipTrash`
+  deletes immediately, `rm -safely` confirms when a tree exceeds
+  `hadoop.shell.safely.delete.limit.num.files`, and `expunge [-immediate]`
+  manages checkpoints. Trash inside encryption zones is not special-cased.
+* `allowSnapshot` and `disallowSnapshot` round out the snapshot commands.
 
 `checksum` prints the same `<path>\t<algorithm>\t<hex>` form as
 `hadoop fs -checksum`, and `get` refuses to overwrite an existing local file

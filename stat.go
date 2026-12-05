@@ -134,6 +134,12 @@ func (fi *FileInfo) BlockSize() int64 {
 	return int64(fi.status.GetBlocksize())
 }
 
+// StoragePolicyID returns the block storage policy ID set on the path, or 0
+// when the path does not specify one (BLOCK_STORAGE_POLICY_ID_UNSPECIFIED).
+func (fi *FileInfo) StoragePolicyID() uint32 {
+	return fi.status.GetStoragePolicy()
+}
+
 // IsSymlink returns true if the file is a symlink.
 func (fi *FileInfo) IsSymlink() bool {
 	return fi.status.GetFileType() == hdfs.HdfsFileStatusProto_IS_SYMLINK

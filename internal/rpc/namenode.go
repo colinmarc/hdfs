@@ -28,7 +28,51 @@ const (
 const (
 	backoffDuration    = 5 * time.Second
 	leaseRenewInterval = 1 * time.Second
+	// maxIdempotentRetries bounds how many times a read-only RPC is retried
+	// after a transport error.
+	maxIdempotentRetries = 2
 )
+
+// idempotentRPCMethods are the namenode calls that can safely be sent again
+// after a connection failure. Mutating calls are deliberately absent: a
+// retry could duplicate a create, rename, or delete.
+var idempotentRPCMethods = map[string]bool{
+	"getBlockLocations":              true,
+	"getServerDefaults":              true,
+	"getFileInfo":                    true,
+	"getListing":                     true,
+	"getBatchedListing":              true,
+	"getContentSummary":              true,
+	"getQuotaUsage":                  true,
+	"getFsStats":                     true,
+	"getFsReplicatedBlockStats":      true,
+	"getFsECBlockGroupStats":         true,
+	"getDatanodeReport":              true,
+	"getDatanodeStorageReport":       true,
+	"getPreferredBlockSize":          true,
+	"getStoragePolicies":             true,
+	"getStoragePolicy":               true,
+	"getAclStatus":                   true,
+	"getXAttrs":                      true,
+	"listXAttrs":                     true,
+	"checkAccess":                    true,
+	"getEZForPath":                   true,
+	"listEncryptionZones":            true,
+	"listReencryptionStatus":         true,
+	"getErasureCodingPolicies":       true,
+	"getErasureCodingPolicy":         true,
+	"getErasureCodingCodecs":         true,
+	"getECTopologyResultForPolicies": true,
+	"getSnapshotDiffReport":          true,
+	"getSnapshotDiffReportListing":   true,
+	"getSnapshottableDirListing":     true,
+	"getHAServiceState":              true,
+	"getCurrentEditLogTxid":          true,
+	"getEditsFromTxid":               true,
+	"getDataEncryptionKey":           true,
+	"renewLease":                     true,
+	"isFileClosed":                   true,
+}
 
 // NamenodeConnection represents an open connection to a namenode.
 type NamenodeConnection struct {
@@ -115,6 +159,8 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 		user = options.User
 	} else if options.KerberosClient != nil {
 		creds := options.KerberosClient.Credentials
+		// Keep the full principal component: the namenode compares the
+		// connection context user with the SASL-authenticated identity.
 		user = creds.UserName()
 		realm = creds.Realm()
 	} else if user == "" {
@@ -242,16 +288,29 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 	c.currentRequestID++
 	requestID := c.currentRequestID
 
+	retries := 0
+	var lastNetworkErr error
+
 	for {
 		err := c.resolveConnection()
 		if err != nil {
+			// A retry can find every namenode in its backoff window. Report
+			// the original transport error instead, which is more useful.
+			if lastNetworkErr != nil {
+				return lastNetworkErr
+			}
 			return err
 		}
 
 		err = c.transport.writeRequest(c.conn, method, requestID, req)
 		if err != nil {
 			c.markFailure(err)
-			continue
+			lastNetworkErr = err
+			if idempotentRPCMethods[method] && retries < maxIdempotentRetries {
+				retries++
+				continue
+			}
+			return err
 		}
 
 		err = c.transport.readResponse(c.conn, method, requestID, resp)
@@ -271,6 +330,11 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 			// A network error (including a timeout) leaves the connection in
 			// an unknown state, so don't reuse it for the next request.
 			c.markFailure(err)
+			lastNetworkErr = err
+			if idempotentRPCMethods[method] && retries < maxIdempotentRetries {
+				retries++
+				continue
+			}
 			return err
 		}
 

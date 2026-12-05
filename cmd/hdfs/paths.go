@@ -16,7 +16,14 @@ var (
 )
 
 func userDir(client *hdfs.Client) string {
-	return path.Join("/user", client.User())
+	// Kerberos principals are "user/host@REALM"; HDFS home directories use
+	// the short user name, like UserGroupInformation.getShortUserName().
+	user := client.User()
+	if i := strings.IndexAny(user, "/@"); i >= 0 {
+		user = user[:i]
+	}
+
+	return path.Join("/user", user)
 }
 
 // normalizePaths parses the hosts out of HDFS URLs, and turns relative paths

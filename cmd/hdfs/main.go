@@ -27,7 +27,8 @@ Global options (accepted before or after the command):
 
 Valid commands:
   ls [-CadhqRrStuUe] [FILE]...
-  rm [-Rrf] [-skipTrash] FILE...
+  rm [-f] [-r|-R] [-skipTrash] [-safely] FILE...
+  expunge [-immediate]
   mv [-nT] SOURCE... DEST
   mkdir [-p] FILE...
   touch [-a] [-m] [-t TIMESTAMP] [-c] FILE...
@@ -41,20 +42,20 @@ Valid commands:
   test [-defrszw] FILE...
   du [-svhx] FILE...
   df [-h] [FILE]...
-  count [-qhvuexs] FILE...
+  count [-qhvuexs] [-t TYPES] FILE...
   stat [FORMAT] FILE...
   find [FILE...] [-name PATTERN] [-iname PATTERN] [-print | -print0]
   checksum [-v] FILE...
   text [-ignoreCrc] SOURCE...
-  get [-f] [-p] [-ignoreCrc] SOURCE... DEST
+  get [-f] [-p] [-ignoreCrc] [-t THREADS] [-q QUEUE] SOURCE... DEST
   getmerge [-nl] [-skip-empty-file] SOURCE... DEST
-  copyToLocal [-f] [-p] [-ignoreCrc] SOURCE... DEST
-  put [-f] [-p] [-d] [-l] SOURCE... DEST
-  copyFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
-  moveFromLocal [-f] [-p] [-d] [-l] SOURCE... DEST
+  copyToLocal [-f] [-p] [-ignoreCrc] [-t THREADS] [-q QUEUE] SOURCE... DEST
+  put [-f] [-p] [-d] [-l] [-t THREADS] [-q QUEUE] SOURCE... DEST
+  copyFromLocal [-f] [-p] [-d] [-l] [-t THREADS] [-q QUEUE] SOURCE... DEST
+  moveFromLocal [-f] [-p] [-d] [-l] [-t THREADS] [-q QUEUE] SOURCE... DEST
   moveToLocal SOURCE DEST
   appendToFile SOURCE... DEST
-  cp [-f] [-p[topax]] [-d] SOURCE... DEST
+  cp [-f] [-p[topax]] [-d] [-t THREADS] [-q QUEUE] SOURCE... DEST
   rmdir [--ignore-fail-on-non-empty] DIR...
   truncate [-w] SIZE FILE...
   concat TARGET SOURCE...
@@ -62,6 +63,8 @@ Valid commands:
   rmr FILE...
   dus FILE...
   setrep [-Rw] REPLICATION FILE...
+  allowSnapshot DIR
+  disallowSnapshot DIR
   createSnapshot DIR [NAME]
   deleteSnapshot DIR NAME
   renameSnapshot DIR OLD NEW
@@ -70,6 +73,12 @@ Valid commands:
   setfacl [-R] --set ACL PATH...
   getfattr [-R] {-n NAME | -d} [-e ENC] PATH...
   setfattr {-n NAME [-v VALUE] | -x NAME} PATH...
+  snapshotDiff DIR FROM TO
+  dfsadmin -report [-live] [-dead] [-decommissioning] [-enteringmaintenance] [-inmaintenance]
+  ec -listPolicies | -listCodecs | -getPolicy -path PATH
+  crypto -listZones
+  storagepolicies -listPolicies | -getStoragePolicy -path PATH
+  haadmin -getServiceState NAMENODE
   usage [COMMAND...]
 `, os.Args[0])
 
@@ -152,20 +161,27 @@ Valid commands:
 	countE    = countOpts.Bool('e')
 	countX    = countOpts.Bool('x')
 	countS    = countOpts.Bool('s')
+	countT    = countOpts.String('t', "")
 
 	cpOpts = getopt.New()
 	cpf    = cpOpts.Bool('f')
 	cpd    = cpOpts.Bool('d')
+	cpT    = cpOpts.Int('t', 1)
+	cpQ    = cpOpts.Int('q', defaultCopyQueueSize)
 
 	putOpts = getopt.New()
 	putf    = putOpts.Bool('f')
 	putp    = putOpts.Bool('p')
 	putd    = putOpts.Bool('d')
 	putl    = putOpts.Bool('l')
+	putT    = putOpts.Int('t', 1)
+	putQ    = putOpts.Int('q', defaultCopyQueueSize)
 
 	getOpts = getopt.New()
 	getf    = getOpts.Bool('f')
 	getp    = getOpts.Bool('p')
+	getT    = getOpts.Int('t', 1)
+	getQ    = getOpts.Int('q', defaultCopyQueueSize)
 
 	truncateOpts = getopt.New()
 	truncateW    = truncateOpts.Bool('w')
@@ -266,9 +282,21 @@ func main() {
 			showECPolicy:     *lse,
 		})
 	case "rm":
-		argv, _ = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
+		var skipTrash, safely bool
+		argv, skipTrash = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
+		argv, safely = stripBoolFlag(argv, "-safely", "--safely")
 		rmOpts.Parse(argv)
-		rm(rmOpts.Args(), *rmr || *rmR, *rmf)
+		rm(rmOpts.Args(), *rmr || *rmR, *rmf, rmOptions{
+			skipTrash: skipTrash,
+			safely:    safely,
+		})
+	case "expunge":
+		var immediate bool
+		argv, immediate = stripBoolFlag(argv, "-immediate", "--immediate")
+		if len(argv) > 1 {
+			fatalWithUsage()
+		}
+		expunge(immediate)
 	case "mv":
 		mvOpts.Parse(argv)
 		mv(mvOpts.Args(), !*mvn, *mvT)
@@ -305,6 +333,8 @@ func main() {
 			preserve:    *putp,
 			directWrite: *putd,
 			lazyPersist: *putl,
+			threads:     *putT,
+			queueSize:   *putQ,
 		})
 	case "copyToLocal":
 		fallthrough
@@ -316,6 +346,8 @@ func main() {
 			force:     *getf,
 			preserve:  *getp,
 			ignoreCrc: ignoreCrc,
+			threads:   *getT,
+			queueSize: *getQ,
 		})
 	case "head":
 		headOpts.Parse(argv)
@@ -342,6 +374,8 @@ func main() {
 			preserve:    *putp,
 			directWrite: *putd,
 			lazyPersist: *putl,
+			threads:     *putT,
+			queueSize:   *putQ,
 		})
 	case "moveFromLocal":
 		putOpts.Parse(argv)
@@ -350,6 +384,8 @@ func main() {
 			preserve:    *putp,
 			directWrite: *putd,
 			lazyPersist: *putl,
+			threads:     *putT,
+			queueSize:   *putQ,
 		})
 	case "moveToLocal":
 		moveToLocal(argv[1:])
@@ -359,7 +395,7 @@ func main() {
 			fatal(err)
 		}
 		cpOpts.Parse(append([]string{argv[0]}, cpArgs...))
-		cp(cpOpts.Args(), *cpf, preserve)
+		cp(cpOpts.Args(), *cpf, preserve, *cpT, *cpQ)
 	case "rmdir":
 		rmdirOpts.Parse(argv)
 		rmdir(rmdirOpts.Args(), *rmdirIgnore)
@@ -373,6 +409,8 @@ func main() {
 			showECPolicy:     *countE,
 			excludeSnapshots: *countX,
 			showSnapshots:    *countS,
+			storageTypes:     *countT,
+			showTypeQuota:    countOpts.IsSet('t'),
 		})
 	case "stat":
 		stat(argv[1:])
@@ -401,9 +439,14 @@ func main() {
 			showECPolicy:     *lse,
 		})
 	case "rmr":
-		argv, _ = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
+		var skipTrash, safely bool
+		argv, skipTrash = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
+		argv, safely = stripBoolFlag(argv, "-safely", "--safely")
 		rmOpts.Parse(append([]string{argv[0], "-r"}, argv[1:]...))
-		rm(rmOpts.Args(), true, *rmf)
+		rm(rmOpts.Args(), true, *rmf, rmOptions{
+			skipTrash: skipTrash,
+			safely:    safely,
+		})
 	case "dus":
 		duOpts.Parse(append([]string{argv[0], "-s"}, argv[1:]...))
 		du(duOpts.Args(), true, *duh, *duv, *dux)
@@ -412,12 +455,28 @@ func main() {
 	case "setrep":
 		setrepOpts.Parse(argv)
 		setrep(setrepOpts.Args(), *setrepR, *setrepW)
+	case "allowSnapshot":
+		allowSnapshot(argv[1:])
+	case "disallowSnapshot":
+		disallowSnapshot(argv[1:])
 	case "createSnapshot":
 		createSnapshot(argv[1:])
 	case "deleteSnapshot":
 		deleteSnapshot(argv[1:])
 	case "renameSnapshot":
 		renameSnapshot(argv[1:])
+	case "snapshotDiff":
+		snapshotDiff(argv[1:])
+	case "dfsadmin":
+		dfsadmin(argv[1:])
+	case "ec":
+		ec(argv[1:])
+	case "crypto":
+		crypto(argv[1:])
+	case "storagepolicies":
+		storagepolicies(argv[1:])
+	case "haadmin":
+		haadmin(argv[1:])
 	case "getfacl":
 		getfaclOpts.Parse(argv)
 		getfacl(getfaclOpts.Args(), *getfaclR)

@@ -16,6 +16,15 @@ type getOptions struct {
 	force     bool
 	preserve  bool
 	ignoreCrc bool
+	threads   int
+	queueSize int
+}
+
+// preservedLocalDir records a local directory whose attributes must be
+// restored after its children have been written.
+type preservedLocalDir struct {
+	remote string
+	local  string
 }
 
 func get(args []string, opts getOptions) {
@@ -59,15 +68,18 @@ func get(args []string, opts getOptions) {
 		fatal(&os.PathError{"get", dest, errors.New("destination must be a directory")})
 	}
 
+	var pool *copyPool
+	if copyThreads(opts.threads) > 1 {
+		pool = newCopyPool(opts.threads, opts.queueSize)
+	}
+
+	var preservedDirs []preservedLocalDir
+
 	for _, source := range expanded {
 		target := dest
 		if destIsDir {
 			target = filepath.Join(dest, path.Base(source))
 		}
-
-		// Preserved directory times must be applied after their children have
-		// been written, so collect them and handle them at the end.
-		var preservedDirs []string
 
 		err = client.Walk(source, func(p string, fi os.FileInfo, err error) error {
 			if err != nil {
@@ -82,7 +94,7 @@ func get(args []string, opts getOptions) {
 				if info, err := os.Stat(fullDest); err == nil {
 					if info.IsDir() {
 						if opts.preserve {
-							preservedDirs = append(preservedDirs, p)
+							preservedDirs = append(preservedDirs, preservedLocalDir{p, fullDest})
 						}
 						return nil
 					}
@@ -103,28 +115,41 @@ func get(args []string, opts getOptions) {
 				}
 
 				if opts.preserve {
-					preservedDirs = append(preservedDirs, p)
+					preservedDirs = append(preservedDirs, preservedLocalDir{p, fullDest})
 				}
 				return nil
 			}
 
-			return getFile(client, p, fullDest, fi, opts)
+			task := func() error {
+				return getFile(client, p, fullDest, fi, opts)
+			}
+
+			if pool == nil {
+				return task()
+			}
+
+			pool.submit(task)
+			return nil
 		})
 
 		if err != nil {
-			fatal(err)
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
 		}
+	}
 
-		if opts.preserve {
-			// Children first: applying a directory's timestamps earlier would
-			// be undone by creating files inside it.
-			for i := len(preservedDirs) - 1; i >= 0; i-- {
-				remote := preservedDirs[i]
-				local := filepath.Join(target, strings.TrimPrefix(remote, source))
-				if err := preserveLocalAttrs(client, remote, local); err != nil {
-					fmt.Fprintln(os.Stderr, err)
-					status = 1
-				}
+	if pool != nil {
+		reportCopyErrors(pool.wait())
+	}
+
+	if opts.preserve {
+		// Children first: applying a directory's timestamps earlier would be
+		// undone by creating files inside it.
+		for i := len(preservedDirs) - 1; i >= 0; i-- {
+			dir := preservedDirs[i]
+			if err := preserveLocalAttrs(client, dir.remote, dir.local); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				status = 1
 			}
 		}
 	}

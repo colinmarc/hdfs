@@ -23,6 +23,36 @@ func fatalSnapshotError(err error) {
 	fatal(err)
 }
 
+func allowSnapshot(args []string) {
+	if len(args) != 1 {
+		fatalWithUsage()
+	}
+
+	dirs, client, err := getClientAndExpandedPaths(args[0:1])
+	if err != nil {
+		fatal(err)
+	}
+
+	if err := client.AllowSnapshots(dirs[0]); err != nil {
+		fatalSnapshotError(err)
+	}
+}
+
+func disallowSnapshot(args []string) {
+	if len(args) != 1 {
+		fatalWithUsage()
+	}
+
+	dirs, client, err := getClientAndExpandedPaths(args[0:1])
+	if err != nil {
+		fatal(err)
+	}
+
+	if err := client.DisallowSnapshots(dirs[0]); err != nil {
+		fatalSnapshotError(err)
+	}
+}
+
 func createSnapshot(args []string) {
 	if len(args) < 1 || len(args) > 2 {
 		fatalWithUsage()

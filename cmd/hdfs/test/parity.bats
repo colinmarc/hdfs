@@ -411,3 +411,29 @@ OUT
   assert_match "Mounted on" "$output"
   assert_match "hdfs://" "$output"
 }
+
+@test "count -q -t matches hadoop" {
+  $HDFS put $ROOT_TEST_DIR/testdata/foo.txt $TEST_DIR/count-t
+
+  # Hadoop 3.4 widened the storage type columns (14/18 vs 13/17); compare the
+  # fields rather than their exact alignment.
+  run bash -c "$HDFS count -q -t DISK $TEST_DIR | tr -s ' ' > $BATS_TMPDIR/count-t.ours"
+  assert_success
+  run bash -c "$HADOOP_FS -count -q -t DISK $TEST_DIR | tr -s ' ' > $BATS_TMPDIR/count-t.theirs"
+  assert_success
+
+  run diff -u "$BATS_TMPDIR/count-t.theirs" "$BATS_TMPDIR/count-t.ours"
+  assert_success
+}
+
+@test "count -u -t -v matches hadoop" {
+  $HDFS put $ROOT_TEST_DIR/testdata/foo.txt $TEST_DIR/count-t
+
+  run bash -c "$HDFS count -u -t DISK,SSD -v $TEST_DIR | tr -s ' ' > $BATS_TMPDIR/count-u.ours"
+  assert_success
+  run bash -c "$HADOOP_FS -count -u -t DISK,SSD -v $TEST_DIR | tr -s ' ' > $BATS_TMPDIR/count-u.theirs"
+  assert_success
+
+  run diff -u "$BATS_TMPDIR/count-u.theirs" "$BATS_TMPDIR/count-u.ours"
+  assert_success
+}

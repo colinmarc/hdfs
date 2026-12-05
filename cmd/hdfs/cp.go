@@ -11,7 +11,14 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func cp(args []string, force bool, preserve preserveAttrs) {
+// cpDirAttrs is a directory whose attributes must be copied after all of its
+// children have been created.
+type cpDirAttrs struct {
+	source string
+	dest   string
+}
+
+func cp(args []string, force bool, preserve preserveAttrs, threads, queueSize int) {
 	if len(args) < 2 {
 		fatalWithUsage()
 	}
@@ -37,20 +44,41 @@ func cp(args []string, force bool, preserve preserveAttrs) {
 		fatal(&os.PathError{"cp", dest, errors.New("destination must be a directory")})
 	}
 
+	var pool *copyPool
+	if copyThreads(threads) > 1 {
+		pool = newCopyPool(threads, queueSize)
+	}
+
+	var dirs []cpDirAttrs
+
 	for _, source := range sources {
 		target := dest
 		if destExists && destInfo.IsDir() {
 			target = path.Join(dest, path.Base(source))
 		}
 
-		if err := copyPath(client, source, target, force, preserve); err != nil {
+		if err := copyPath(client, source, target, force, preserve, pool, &dirs); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+		}
+	}
+
+	if pool != nil {
+		reportCopyErrors(pool.wait())
+	}
+
+	// Apply directory attributes after their children: creating children
+	// changes the parent's modification time.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		dir := dirs[i]
+		if err := preserveFileAttributes(client, dir.source, dir.dest, preserve); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
 		}
 	}
 }
 
-func copyPath(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs) error {
+func copyPath(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs, pool *copyPool, dirs *[]cpDirAttrs) error {
 	if source == dest {
 		return &os.PathError{"cp", source, errors.New("source and destination are the same")}
 	}
@@ -61,10 +89,19 @@ func copyPath(client *hdfs.Client, source, dest string, force bool, preserve pre
 	}
 
 	if info.IsDir() {
-		return copyDir(client, source, dest, force, preserve)
+		return copyDir(client, source, dest, force, preserve, pool, dirs)
 	}
 
-	return copyFile(client, source, dest, force, preserve)
+	task := func() error {
+		return copyFile(client, source, dest, force, preserve)
+	}
+
+	if pool == nil {
+		return task()
+	}
+
+	pool.submit(task)
+	return nil
 }
 
 func copyFile(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs) error {
@@ -116,7 +153,7 @@ func copyFile(client *hdfs.Client, source, dest string, force bool, preserve pre
 	return preserveFileAttributes(client, source, dest, preserve)
 }
 
-func copyDir(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs) error {
+func copyDir(client *hdfs.Client, source, dest string, force bool, preserve preserveAttrs, pool *copyPool, dirs *[]cpDirAttrs) error {
 	if dest == source || strings.HasPrefix(dest, source+"/") {
 		return &os.PathError{"cp", dest, errors.New("cannot copy a directory into itself")}
 	}
@@ -144,7 +181,6 @@ func copyDir(client *hdfs.Client, source, dest string, force bool, preserve pres
 		return err
 	}
 
-	var dirs []string
 	err = client.Walk(source, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -164,27 +200,32 @@ func copyDir(client *hdfs.Client, source, dest string, force bool, preserve pres
 			if err := client.MkdirAll(target, mode); err != nil {
 				return err
 			}
-			dirs = append(dirs, p)
+			if preserve.any() {
+				*dirs = append(*dirs, cpDirAttrs{p, target})
+			}
 			return nil
 		}
 
-		return copyFile(client, p, target, force, preserve)
+		task := func() error {
+			return copyFile(client, p, target, force, preserve)
+		}
+
+		if pool == nil {
+			return task()
+		}
+
+		pool.submit(task)
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	// Apply directory attributes after their children: creating children
-	// changes the parent's modification time.
-	for i := len(dirs) - 1; i >= 0; i-- {
-		src := dirs[i]
-		rel := strings.TrimPrefix(strings.TrimPrefix(src, source), "/")
-		if err := preserveFileAttributes(client, src, path.Join(dest, rel), preserve); err != nil {
-			return err
-		}
+	if preserve.any() {
+		*dirs = append(*dirs, cpDirAttrs{source, dest})
 	}
 
-	return preserveFileAttributes(client, source, dest, preserve)
+	return nil
 }
 
 func preserveFileAttributes(client *hdfs.Client, source, dest string, preserve preserveAttrs) error {

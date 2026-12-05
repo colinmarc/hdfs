@@ -43,6 +43,7 @@ type Client struct {
 	namenode *rpc.NamenodeConnection
 	options  ClientOptions
 
+	cacheMu       sync.Mutex
 	defaults      *hdfs.FsServerDefaultsProto
 	encryptionKey *hdfs.DataEncryptionKeyProto
 
@@ -468,6 +469,9 @@ func (c *Client) CopyToRemote(src string, dst string) error {
 }
 
 func (c *Client) fetchDataEncryptionKey() (*hdfs.DataEncryptionKeyProto, error) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
 	if c.encryptionKey != nil {
 		return c.encryptionKey, nil
 	}

@@ -9,7 +9,11 @@ func moveFromLocal(args []string, opts putOptions) {
 		fatalWithUsage()
 	}
 
-	put(args, opts)
+	// Do not remove the local sources when any copy failed, or data would be
+	// lost.
+	if err := put(args, opts); err != nil {
+		return
+	}
 
 	for _, source := range args[:len(args)-1] {
 		if source == "-" {

@@ -40,6 +40,9 @@ func (c *Client) ServerDefaults() (ServerDefaults, error) {
 }
 
 func (c *Client) fetchDefaults() (*hdfs.FsServerDefaultsProto, error) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
 	if c.defaults != nil {
 		return c.defaults, nil
 	}
